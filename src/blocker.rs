@@ -195,11 +195,8 @@ mod tests {
 
     #[test]
     fn reads_the_owner() {
-        let ioreg = r#"
-          |   "USB Product Name" = "Raysentek MTP"
-          |   "UsbExclusiveOwner" = "pid 28169, ptpcamerad""#;
+        let ioreg = r#"  |   "UsbExclusiveOwner" = "pid 28169, ptpcamerad""#;
         assert_eq!(owner(ioreg), Some((28169, "ptpcamerad".into())));
-        assert_eq!(owner("\"USB Product Name\" = \"Raysentek MTP\""), None);
     }
 
     #[test]

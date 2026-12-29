@@ -172,6 +172,9 @@ fn photos_in(folder: &Path) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
     use crate::camera::tests::{simulate, simulated};
+    use crate::thermal::tests::photo;
+    use std::time::{Duration, UNIX_EPOCH};
+    use tempfile::TempDir;
 
     const PHOTOS: Options = Options {
         tiff: false,
@@ -179,14 +182,19 @@ mod tests {
         force: false,
     };
 
-    #[tokio::test]
-    async fn copies_new_files_and_verifies_existing_files() {
-        let (source, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for name in ["IR202612/b.jpeg", "IR202507/a.jpeg"] {
+    fn import_dirs(names: &[&str]) -> (TempDir, TempDir) {
+        let source = tempfile::tempdir().unwrap();
+        for &name in names {
             let path = source.path().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, name).unwrap();
         }
+        (source, tempfile::tempdir().unwrap())
+    }
+
+    #[tokio::test]
+    async fn copies_new_files_and_verifies_existing_files() {
+        let (source, target) = import_dirs(&["IR202612/b.jpeg", "IR202507/a.jpeg"]);
         let camera = simulated(source.path()).await;
         let paths: Vec<_> = camera.items.iter().map(|i| i.path.clone()).collect();
         assert_eq!(
@@ -213,9 +221,9 @@ mod tests {
 
     #[tokio::test]
     async fn import_and_convert_verify_the_same_tiff_on_repeat_runs() {
-        let (src, dest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (src, dest) = import_dirs(&[]);
         let name = "IR20261229154713.jpeg";
-        let jpeg = crate::thermal::tests::photo(100, &[18_500; 256], 6);
+        let jpeg = photo(100, &[18_500; 256], 6);
         fs::write(src.path().join(name), &jpeg).unwrap();
         let camera = simulated(src.path()).await;
         let options = Options {
@@ -232,6 +240,15 @@ mod tests {
         assert!(copy_all(&camera, dest.path(), options).await.is_err());
         assert!(convert(std::slice::from_ref(&local), options).is_err());
         assert_eq!(fs::metadata(&tiff).unwrap().len(), 0);
+
+        // Rewriting the JPEG with identical bytes would change its timestamp.
+        let modified = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&local)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         copy_all(
             &camera,
             dest.path(),
@@ -243,16 +260,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read(tiff).unwrap(), good);
+        assert_eq!(fs::metadata(&local).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read(local).unwrap(), jpeg);
         camera.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn incomplete_list_still_copies_readable_files_and_fails() {
-        let (src, dest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for name in ["a.jpeg", "b.jpeg"] {
-            fs::write(src.path().join(name), name).unwrap();
-        }
+        let (src, dest) = import_dirs(&["a.jpeg", "b.jpeg"]);
         let camera = simulate(&[src.path()], &["b.jpeg"]).await.unwrap();
         assert_eq!(camera.unreadable, 1);
         assert!(copy_all(&camera, dest.path(), PHOTOS).await.is_err());
@@ -262,10 +277,7 @@ mod tests {
 
     #[tokio::test]
     async fn ambiguous_exports_fail_before_copying_any_files() {
-        let (src, dest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for name in ["a.jpeg", "a.jpg"] {
-            fs::write(src.path().join(name), name).unwrap();
-        }
+        let (src, dest) = import_dirs(&["a.jpeg", "a.jpg"]);
         let camera = simulated(src.path()).await;
         let options = Options {
             tiff: true,
@@ -284,8 +296,9 @@ mod tests {
         let jpg = dir.path().join("a.jpg");
         let jpeg = dir.path().join("a.jpeg");
         let tiff = dir.path().join("a.tiff");
+        let original = photo(100, &[18_500; 256], 1);
         for p in [&jpg, &jpeg, &tiff] {
-            fs::write(p, "original").unwrap();
+            fs::write(p, &original).unwrap();
         }
         let options = Options {
             tiff: true,
@@ -299,7 +312,7 @@ mod tests {
         ] {
             let error = convert(&paths, options).unwrap_err();
             assert!(error.to_string().contains("a.tiff"), "{error}");
+            assert_eq!(fs::read(&tiff).unwrap(), original);
         }
-        assert_eq!(fs::read(tiff).unwrap(), b"original");
     }
 }

@@ -147,8 +147,13 @@ mod tests {
         assert!(open().claim().is_err());
         assert!(!mounted.import_requested().unwrap());
         let import = tokio::spawn(open().request_camera());
-        tokio::task::yield_now().await;
-        assert!(mounted.import_requested().unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mounted.import_requested().unwrap() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("importer did not request the camera");
         assert!(open().request_camera().await.is_err());
         let resume = tokio::spawn(mounted.wait_for_import());
         let importing = import.await.unwrap().unwrap();

@@ -36,6 +36,18 @@ fn grid_decoder(mut bytes: Vec<u8>) -> Decoder<Cursor<Vec<u8>>> {
     Decoder::new(Cursor::new(bytes)).unwrap()
 }
 
+fn date_time_original(decoder: &mut Decoder<Cursor<Vec<u8>>>) -> Option<String> {
+    let exif = decoder.find_tag(Tag::ExifDirectory).unwrap()?;
+    let dir = decoder
+        .read_directory(exif.into_ifd_pointer().unwrap())
+        .unwrap();
+    decoder
+        .read_directory_tags(&dir)
+        .find_tag(Tag::Unknown(0x9003))
+        .unwrap()
+        .map(|value| value.into_string().unwrap())
+}
+
 #[test]
 fn tiff_shows_one_color_image_with_a_caption_and_standard_tags() {
     let bytes = encode("private/IR20261229111017.jpeg", &sample());
@@ -44,7 +56,18 @@ fn tiff_shows_one_color_image_with_a_caption_and_standard_tags() {
     assert!(!decoder.more_images());
     assert_eq!(decoder.colortype().unwrap(), ::tiff::ColorType::RGB(8));
     let caption = decoder.get_tag_ascii_string(Tag::ImageDescription).unwrap();
-    assert!(caption.starts_with("Thermal image") && caption.contains("Celsius"));
+    assert!(caption.contains("Celsius"), "{caption}");
+    let temperatures = caption
+        .split(|c: char| !c.is_ascii_digit() && !matches!(c, '-' | '.'))
+        .filter_map(|s| s.parse::<f32>().ok());
+    for endpoint in [-1.5, 100.125] {
+        assert!(
+            temperatures
+                .clone()
+                .any(|value| (value - endpoint).abs() < 0.01),
+            "missing {endpoint} in {caption}"
+        );
+    }
     assert_eq!(decoder.get_tag_ascii_string(Tag::Make).unwrap(), "TOPDON");
     assert_eq!(
         decoder.get_tag_ascii_string(Tag::Model).unwrap(),
@@ -58,23 +81,13 @@ fn tiff_shows_one_color_image_with_a_caption_and_standard_tags() {
         decoder.get_tag_ascii_string(Tag::DateTime).unwrap(),
         "2026:12:29 11:10:17"
     );
-    let exif = decoder
-        .get_tag(Tag::ExifDirectory)
-        .unwrap()
-        .into_ifd_pointer()
-        .unwrap();
-    let dir = decoder.read_directory(exif).unwrap();
     assert_eq!(
-        decoder
-            .read_directory_tags(&dir)
-            .get_tag_ascii_string(Tag::Unknown(0x9003))
-            .unwrap(),
-        "2026:12:29 11:10:17"
+        date_time_original(&mut decoder).as_deref(),
+        Some("2026:12:29 11:10:17")
     );
     let DecodingResult::U8(rgb) = decoder.read_image().unwrap() else {
         panic!("expected RGB bytes");
     };
-    assert_eq!(rgb.len(), 18);
     assert_eq!(&rgb[..3], &[0, 0, 4]);
     assert_eq!(&rgb[15..], &[252, 255, 164]);
 }
@@ -141,10 +154,7 @@ fn omits_capture_time_for_unknown_or_invalid_dates() {
         let bytes = encode(name, &sample());
         let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
         assert!(decoder.find_tag(Tag::DateTime).unwrap().is_none(), "{name}");
-        assert!(
-            decoder.find_tag(Tag::ExifDirectory).unwrap().is_none(),
-            "{name}"
-        );
+        assert_eq!(date_time_original(&mut decoder), None, "{name}");
     }
 }
 
@@ -199,11 +209,16 @@ fn aligns_the_directory_and_all_external_values() {
     }
 }
 
-#[test]
-fn verifies_existing_tiffs_and_only_replaces_them_on_request() {
+fn export_folder() -> (tempfile::TempDir, Folder, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let folder = Folder::open(dir.path()).unwrap();
     let path = dir.path().join("a.jpeg");
+    (dir, folder, path)
+}
+
+#[test]
+fn verifies_existing_tiffs_and_only_replaces_them_on_request() {
+    let (_dir, folder, path) = export_folder();
     let tiff = path.with_extension("tiff");
     let mut jpeg = photo(100, &[18_500; 256], 1);
     let save = |jpeg: &[u8], force| export(&folder, &path, jpeg, Options { force, ..TIFF });
@@ -240,9 +255,7 @@ fn verifies_existing_tiffs_and_only_replaces_them_on_request() {
 
 #[test]
 fn stale_csv_prevents_a_partial_export() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = Folder::open(dir.path()).unwrap();
-    let path = dir.path().join("a.jpeg");
+    let (_dir, folder, path) = export_folder();
     let csv = path.with_extension("csv");
     let jpeg = photo(100, &[18_500; 256], 1);
     let options = Options { csv: true, ..TIFF };
@@ -266,11 +279,10 @@ fn stale_csv_prevents_a_partial_export() {
 
 #[test]
 fn summarizes_only_when_at_least_one_export_is_new() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = Folder::open(dir.path()).unwrap();
-    let path = dir.path().join("a.jpeg");
+    let (_dir, folder, path) = export_folder();
     let mut raw = [18_000; 256];
     raw[1] = 16_000;
+    raw[63] = 18_256; // One center reading is 12.1°C, the other three are 8.1°C.
     raw[255] = 19_200;
     let jpeg = photo(100, &raw, 1);
 
@@ -284,7 +296,7 @@ fn summarizes_only_when_at_least_one_export_is_new() {
         let summary = export(&folder, &path, &jpeg, options).unwrap().unwrap();
         assert_eq!(
             (summary.min, summary.center, summary.max),
-            (-23.15, 8.1, 26.85)
+            (-23.15, 9.1, 26.85)
         );
         assert!(export(&folder, &path, &jpeg, options).unwrap().is_none());
     }

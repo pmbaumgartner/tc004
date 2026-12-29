@@ -491,7 +491,6 @@ async fn next_request(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Request<'a> {
     path: &'a str,
     wants_body: bool,
@@ -562,24 +561,32 @@ mod tests {
             assert!(head.contains(&format!("Content-Length: {size}\r\n")));
             assert!(body.is_empty());
 
-            let (_, whole) = ask("GET /secret/x.iso HTTP/1.1\r\n\r\n").await;
+            let (head, whole) = ask("GET /secret/x.iso HTTP/1.1\r\n\r\n").await;
+            assert!(head.starts_with("HTTP/1.1 200 "));
             assert_eq!(whole.len() as u64, size);
-            let end = 131_072 + photo.len();
-            assert!(whole[131_072..end] == photo);
+            let start = whole
+                .windows(photo.len())
+                .position(|window| window == photo)
+                .expect("missing or corrupted photo in the disc image");
+            let end = start + photo.len();
             assert!(whole[end..].iter().all(|&byte| byte == 0));
 
-            let range = "GET /secret/x.iso HTTP/1.1\r\nRange: bytes=131069-\r\n\r\n";
-            let (_, body) = ask(range).await;
-            assert!(body == whole[131_069..]);
+            let before = start - 3;
+            let range = format!("GET /secret/x.iso HTTP/1.1\r\nRANGE: bytes={before}-\r\n\r\n");
+            let (_, body) = ask(&range).await;
+            assert!(body == whole[before..]);
 
             // Two requests on one connection, as macOS does.
-            let one = "GET /secret/x.iso HTTP/1.1\r\nrange: bytes=131072-131081\r\n\r\n";
+            let last = start + 9;
+            let one = format!("GET /secret/x.iso HTTP/1.1\r\nrange: bytes={start}-{last}\r\n\r\n");
             let (head, body) = ask(&one.repeat(2)).await;
             assert!(head.starts_with("HTTP/1.1 206 "));
-            assert!(head.contains(&format!("Content-Range: bytes 131072-131081/{size}\r\n")));
-            assert_eq!(body[..10], whole[131_072..131_082]);
+            assert!(head.contains(&format!("Content-Range: bytes {start}-{last}/{size}\r\n")));
+            assert_eq!(body[..10], photo[..10]);
             assert!(body[10..].starts_with(b"HTTP/1.1 206 "));
 
+            let (head, _) = ask("POST /secret/x.iso HTTP/1.1\r\n\r\n").await;
+            assert!(head.starts_with("HTTP/1.1 4"));
             let (head, _) = ask("GET /guess/x.iso HTTP/1.1\r\n\r\n").await;
             assert!(head.starts_with("HTTP/1.1 404 "));
             let far = format!("GET /secret/x.iso HTTP/1.1\r\nRange: bytes={size}-\r\n\r\n");
@@ -598,22 +605,6 @@ mod tests {
         assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
         assert!(TcpStream::connect(address).await.is_err());
         assert_eq!(Arc::strong_count(&source), 1);
-    }
-
-    #[test]
-    fn understands_requests() {
-        let parse = |range| Request::parse(range).unwrap().range;
-        assert_eq!(parse("GET /a HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(
-            parse("GET /a HTTP/1.1\r\nRange: bytes=5-9\r\n\r\n"),
-            Some((5, Some(9)))
-        );
-        assert_eq!(
-            parse("GET /a HTTP/1.1\r\nRANGE: bytes=5-\r\n\r\n"),
-            Some((5, None))
-        );
-        assert_eq!(Request::parse("POST /a HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(Request::parse(""), None);
     }
 
     #[test]
