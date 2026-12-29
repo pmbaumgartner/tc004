@@ -180,7 +180,7 @@ impl Folder {
         result
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     fn publish(&self, tmp: &OsStr, name: &OsStr, replace: bool) -> io::Result<()> {
         let flags = if replace {
             at::RenameFlags::empty()
@@ -191,18 +191,12 @@ impl Folder {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(unix))]
     fn publish(&self, tmp: &OsStr, name: &OsStr, replace: bool) -> io::Result<()> {
         if replace {
-            #[cfg(unix)]
-            at::renameat(&self.dir, tmp, &self.dir, name)?;
-            #[cfg(not(unix))]
             fs::rename(self.path.join(tmp), self.path.join(name))?;
         } else {
             // Creating a hard link never replaces an existing file.
-            #[cfg(unix)]
-            at::linkat(&self.dir, tmp, &self.dir, name, AtFlags::empty())?;
-            #[cfg(not(unix))]
             fs::hard_link(self.path.join(tmp), self.path.join(name))?;
             self.remove_temp(tmp);
         }

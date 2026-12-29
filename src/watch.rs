@@ -32,18 +32,12 @@ pub async fn watch() -> Result<()> {
         if connection.is_some() && connection != done {
             match show(&mut stop).await {
                 Ok(End::Stopped) => return Ok(()),
-                Ok(End::Import) => {
-                    done = None;
-                    continue;
-                }
+                Ok(End::Import) => continue,
                 Ok(End::Ejected(shown)) => {
                     log("Ejected. Waiting for the camera to be plugged in again.");
                     done = shown;
                 }
-                Ok(End::Unplugged(shown)) => {
-                    log("The camera was unplugged or turned off.");
-                    done = Some(shown);
-                }
+                Ok(End::Unplugged) => log("The camera was unplugged or turned off."),
                 Err(error) if error.is::<Busy>() => {
                     busy = true;
                     if told_busy != connection {

@@ -49,7 +49,7 @@ pub async fn once(permission: Permission) -> Result<()> {
     match end.await? {
         End::Ejected(_) | End::Stopped => println!("Ejected. You can unplug the camera."),
         End::Import => println!("Ejected for import."),
-        End::Unplugged(_) => println!("The camera was unplugged or turned off."),
+        End::Unplugged => println!("The camera was unplugged or turned off."),
     }
     Ok(())
 }
@@ -79,7 +79,7 @@ impl Stop {
 /// Why the drive went away and which connection the watcher should skip.
 pub enum End {
     Ejected(Option<DeviceId>),
-    Unplugged(DeviceId),
+    Unplugged,
     Stopped,
     Import,
 }
@@ -122,7 +122,7 @@ pub async fn mount(
         .into_inner()
         .camera;
     if let Err(error) = camera.close().await
-        && !matches!(result, Ok(End::Unplugged(_)))
+        && !matches!(result, Ok(End::Unplugged))
     {
         eprintln!("Warning: the camera did not disconnect cleanly: {error}");
     }
@@ -166,7 +166,7 @@ async fn wait(session: &Session, folder: &Path, connection: Option<DeviceId>) ->
         if let Some(id) = connection
             && camera::connection() != Some(id)
         {
-            return Ok(End::Unplugged(id));
+            return Ok(End::Unplugged);
         }
         if session.import_requested()? {
             return Ok(End::Import);
@@ -223,12 +223,6 @@ async fn clean_up(session: &mut Session) -> Result<()> {
     if url.is_empty() {
         return Ok(());
     }
-    if !valid_image_url(&url) {
-        session.record("")?;
-        bail!(
-            "cleared an incomplete camera session record. Eject any remaining camera drive in Finder and try again"
-        );
-    }
     let find = async || {
         let info = run("/usr/bin/hdiutil", &["info"]).await?;
         device(&info, &url)
@@ -244,22 +238,6 @@ async fn clean_up(session: &mut Session) -> Result<()> {
         }
     }
     session.record("")
-}
-
-fn valid_image_url(url: &str) -> bool {
-    let Some((port, rest)) = url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|s| s.split_once('/'))
-    else {
-        return false;
-    };
-    let Some((token, name)) = rest.split_once('/') else {
-        return false;
-    };
-    port.parse::<u16>().is_ok_and(|n| n != 0)
-        && token.len() == 32
-        && token.bytes().all(|c| c.is_ascii_hexdigit())
-        && name == IMAGE
 }
 
 /// Find the whole disk in one matching section of hdiutil info.
@@ -642,7 +620,5 @@ mod tests {
         );
         assert!(device(&info.repeat(2), url).is_err());
         assert!(device(&info.replace("disk9", "disk9s1"), url).is_err());
-        assert!(!valid_image_url(url));
-        assert!(valid_image_url(&url.replace("abc", &secret().unwrap())));
     }
 }

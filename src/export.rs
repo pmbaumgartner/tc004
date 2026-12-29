@@ -3,7 +3,6 @@
 use crate::files::{self, Folder};
 use crate::thermal::Thermal;
 use anyhow::{Context, Result, ensure};
-use std::cell::LazyCell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -61,13 +60,12 @@ pub fn export(
         return Ok(None);
     }
     let thermal = Thermal::from_jpeg(jpeg)?;
-    // Share the TIFF range with the summary. A matching CSV alone needs neither.
-    let range = LazyCell::new(|| thermal.range());
+    let range = thermal.range();
     let mut pending = Vec::new();
     for (format, path) in options.outputs(photo) {
         let name = path.file_name().context("missing file name")?;
         let bytes = match format {
-            Format::Tiff => tiff::encode(photo, jpeg, &thermal, *range)?,
+            Format::Tiff => tiff::encode(photo, jpeg, &thermal, range)?,
             Format::Csv => to_csv(&thermal).into_bytes(),
         };
         // Both formats are deterministic. Comparing the entire file also catches
@@ -95,7 +93,7 @@ pub fn export(
             .write(name, &bytes, None, options.force)
             .with_context(|| format!("could not write {}", path.display()))?;
     }
-    let [min, max] = *range;
+    let [min, max] = range;
     Ok(Some(Summary {
         center: thermal.center(),
         min,
