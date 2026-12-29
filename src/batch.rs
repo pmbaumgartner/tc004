@@ -3,7 +3,7 @@
 use crate::camera::{Camera, Item};
 use crate::export::{self, Options};
 use crate::files::Folder;
-use crate::thermal::{Error as ThermalError, Thermal};
+use crate::thermal::Error as ThermalError;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -128,11 +128,7 @@ fn check_failures(failed: usize) -> Result<()> {
 
 /// Save a photo's temperatures beside it if asked to, and show a summary.
 fn export_photo(folder: &Folder, photo: &Path, bytes: &[u8], options: Options) -> Result<()> {
-    if !options.tiff && !options.csv {
-        return Ok(());
-    }
-    let thermal = Thermal::from_jpeg(bytes)?;
-    if export::export(folder, photo, &thermal, options)? {
+    if let Some(thermal) = export::export(folder, photo, bytes, options)? {
         println!(
             "{}  center {}  max {}  min {}",
             photo.file_name().unwrap_or_default().to_string_lossy(),
@@ -212,6 +208,42 @@ mod tests {
             assert_eq!(fs::read(&dest).unwrap(), other.as_bytes());
         }
         assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        camera.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_and_convert_verify_the_same_tiff_on_repeat_runs() {
+        let (src, dest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let name = "IR20261229154713.jpeg";
+        let jpeg = crate::thermal::tests::photo(100, &[18_500; 256], 6);
+        fs::write(src.path().join(name), &jpeg).unwrap();
+        let camera = simulated(src.path()).await;
+        let options = Options {
+            tiff: true,
+            ..PHOTOS
+        };
+        let local = dest.path().join(name);
+        let tiff = local.with_extension("tiff");
+        copy_all(&camera, dest.path(), options).await.unwrap();
+        let good = fs::read(&tiff).unwrap();
+        convert(std::slice::from_ref(&local), options).unwrap();
+
+        fs::write(&tiff, []).unwrap();
+        assert!(copy_all(&camera, dest.path(), options).await.is_err());
+        assert!(convert(std::slice::from_ref(&local), options).is_err());
+        assert_eq!(fs::metadata(&tiff).unwrap().len(), 0);
+        copy_all(
+            &camera,
+            dest.path(),
+            Options {
+                force: true,
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(tiff).unwrap(), good);
+        assert_eq!(fs::read(local).unwrap(), jpeg);
         camera.close().await.unwrap();
     }
 

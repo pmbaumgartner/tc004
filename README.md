@@ -86,30 +86,81 @@ you ejected yourself stays ejected.
 
 ## Get the temperatures
 
-Each photo contains a 128 x 128 grid of temperature readings. To save it as a TIFF
-beside each photo:
+Each photo contains a 128 × 128 grid of temperatures. This command saves a
+color heatmap and its full temperature grid in one TIFF beside each photo.
 
 ```bash
 tc004 convert ~/Pictures/TC004-Mini
 ```
 
-Add `--csv` to save a CSV file as well, or `--force` to replace earlier TIFF and CSV
-files. To do it while importing, use `tc004 import --tiff`.
+Open the TIFF in Preview or use Quick Look in Finder. Dark colors show the
+coldest areas and light colors show the hottest. Each image uses its own
+temperature range, so the same color can mean different temperatures in two
+photos. The image description gives the range in degrees Celsius.
+
+Use `tc004 import --tiff` to convert while importing. Add `--csv` to either
+command for a separate table of temperatures rounded to two decimal places.
+
+Keep the original JPEG. It contains the camera's raw readings. Editing and
+re-saving either file in an image editor can remove the embedded data.
+
+Both commands check existing exports byte for byte against a fresh conversion.
+Matching files stay untouched. If a file differs, the command reports a failure
+and leaves it alone. This includes older TIFFs that contain only a temperature grid
+and files edited in another program. Use `--force` to replace the requested
+exports after saving any edits you want to keep. It never replaces an original JPEG.
 
 If two photos would produce the same output, rename one before converting.
 For example, `room.jpg` and `room.jpeg` both need `room.tiff`. Even with
 `--force`, the command rejects this conflict before writing anything.
 
-- **JPEG:** the original photo. Keep it, because it holds the raw data. Editing or
-  re-saving it usually removes the temperatures.
-- **TIFF:** one 32-bit number per reading, in °C. ImageJ, QGIS and Python can read it.
-  Ordinary image viewers may show it as plain white.
-- **CSV:** 128 rows of 128 temperatures, in °C.
+### Read the embedded temperatures
 
-Keep in mind:
+The visible image is an 8-bit RGB heatmap. Each pixel corresponds to one
+reading in the first TIFF SubIFD (tag 330), a 32-bit floating-point image in
+degrees Celsius. Both images are already rotated upright. A reader that opens
+only the main image will see colors. To read the measurements and metadata
+with Python's `tifffile` package, use the embedded image.
 
-- The camera takes the picture and the temperatures at slightly different moments.
-  If something moved, they will not match exactly.
+```python
+import json
+import tifffile
+
+with tifffile.TiffFile("room.tiff") as tif:
+    thermal = tif.pages[0].pages[0]
+    grid = thermal.asarray()
+    metadata = json.loads(thermal.description)
+
+print(grid.min(), grid.max(), metadata["temperature_unit"])
+print(metadata["estimated_pixels"])
+```
+
+The main image has a readable caption and standard tags for the camera and
+software. For valid camera filenames such as `IR20261229111017.jpeg`, the
+capture time comes from the filename and is stored in EXIF `DateTimeOriginal`
+and TIFF `DateTime`. The camera supplies no time zone.
+
+The SubIFD's `ImageDescription` holds one JSON document (schema version 2).
+It records the source filename, SHA-256 of the entire original JPEG, temperature
+unit, decoder version and clockwise rotation. The `estimated_pixels` list
+identifies readings filled in from neighbors. Each pair is `[x, y]` after
+rotation. The top left is `[0, 0]`, x increases to the right and y increases
+downward. Use `grid[y, x]` to read the value.
+
+`preview.range_celsius` gives the minimum and maximum temperatures.
+`preview.rgb_stops` lists the Inferno colors at equal intervals across that
+range. The exporter interpolates each RGB channel linearly and uses the
+middle color for a uniform scene.
+
+`repair.reading_shift` counts readings and `repair.block_shift_bytes`
+gives the signed correction to the misplaced block. A negative value means
+the bytes moved earlier in the file. Zero means no block repair was applied.
+`emissivity` is `null` because the photo does not record it.
+
+### Measurement limits
+
+- The camera takes the JPEG picture and the temperatures at slightly different
+  moments. The TIFF heatmap is drawn directly from the readings.
 - One or two readings per photo are missing. They are filled in from their neighbors.
 - The photo does not record the emissivity setting. Shiny surfaces may read wrong.
 

@@ -53,8 +53,12 @@ pub struct Thermal {
     pub width: usize,
     pub height: usize,
     pub celsius: Vec<f32>,
-    /// Readings the camera failed to save, filled in from their neighbors.
-    pub estimated: usize,
+    /// Zero-based (x, y) in the oriented grid, measured from the top left.
+    pub estimated: Vec<(usize, usize)>,
+    /// Signed displacement applied to the misplaced block. Zero means no repair.
+    pub block_shift_bytes: i8,
+    /// Clockwise rotation applied to the sensor grid.
+    pub rotation_degrees: u16,
 }
 
 impl Thermal {
@@ -63,12 +67,15 @@ impl Thermal {
             return Err(Error::NotJpeg);
         }
         let grid = find_grid(file).ok_or(Error::NoGrid)?;
-        let (stored, mut lost) = undo_misplaced_block(file, &grid);
+        let (stored, repair) = undo_misplaced_block(file, &grid);
 
         // Move every reading along by one. The first is missing, and the last is surplus.
-        lost.iter_mut().for_each(|i| *i += 1);
-        lost.retain(|&i| i < stored.len());
-        lost.push(0);
+        let mut lost = vec![0];
+        if let Some(block) = &repair
+            && block.lost + 1 < stored.len()
+        {
+            lost.push(block.lost + 1);
+        }
         let mut celsius = vec![0.0; stored.len()];
         for (reading, &raw) in celsius[1..].iter_mut().zip(&stored) {
             *reading = to_celsius(raw);
@@ -80,7 +87,12 @@ impl Thermal {
             width: grid.width,
             height: grid.height,
             celsius,
-            estimated: lost.len(),
+            estimated: lost
+                .into_iter()
+                .map(|i| (i % grid.width, i / grid.width))
+                .collect(),
+            block_shift_bytes: repair.map_or(0, |block| block.shift),
+            rotation_degrees: 0,
         };
         Ok(sensor.oriented(exif_orientation(file)))
     }
@@ -106,29 +118,37 @@ impl Thermal {
             .fold(f32::NEG_INFINITY, f32::max)
     }
 
-    /// Apply the rotation that the EXIF orientation tag asks a viewer to apply.
+    /// Use the same mapping for the readings and the locations of estimates.
     fn oriented(self, orientation: u8) -> Self {
         let (w, h) = (self.width, self.height);
-        let (width, height) = if matches!(orientation, 6 | 8) {
-            (h, w)
-        } else {
-            (w, h)
-        };
-        let mut celsius = Vec::with_capacity(w * h);
-        for y in 0..height {
-            for x in 0..width {
-                celsius.push(match orientation {
-                    3 => self.at(w - 1 - x, h - 1 - y),
-                    6 => self.at(y, h - 1 - x),
-                    8 => self.at(w - 1 - y, x),
-                    _ => self.at(x, y),
-                });
+        match orientation {
+            3 => self.rotate(w, h, 180, |(x, y)| (w - 1 - x, h - 1 - y)),
+            6 => self.rotate(h, w, 90, |(x, y)| (h - 1 - y, x)),
+            8 => self.rotate(h, w, 270, |(x, y)| (y, w - 1 - x)),
+            _ => self,
+        }
+    }
+
+    fn rotate(
+        self,
+        width: usize,
+        height: usize,
+        rotation_degrees: u16,
+        rotate: impl Fn((usize, usize)) -> (usize, usize),
+    ) -> Self {
+        let mut celsius = vec![0.0; width * height];
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let (column, row) = rotate((x, y));
+                celsius[row * width + column] = self.at(x, y);
             }
         }
         Self {
             width,
             height,
             celsius,
+            estimated: self.estimated.into_iter().map(rotate).collect(),
+            rotation_degrees,
             ..self
         }
     }
@@ -170,27 +190,34 @@ fn find_grid(file: &[u8]) -> Option<Grid> {
     })
 }
 
-/// Undo a file-writing bug in the camera, and list the readings it lost.
+struct BlockRepair {
+    shift: i8,
+    /// Index of the missing reading before correcting the one-reading delay.
+    lost: usize,
+}
+
+/// Undo a file-writing bug in the camera and report the actual repair.
 ///
 /// The camera writes the last 63 whole sectors in one go. Unless the grid starts
 /// at a multiple of 4 bytes, that block lands 1 or 2 bytes away from where it
 /// belongs, and the byte or two at one end is lost. An odd distance swaps the high
 /// and low bytes, which turns the temperatures into nonsense.
-fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Vec<usize>) {
-    let original = || (readings(&file[grid.data..]), Vec::new());
+fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Option<BlockRepair>) {
+    let original = || (readings(&file[grid.data..]), None);
 
     let end = file.len() / SECTOR * SECTOR;
     let Some(start) = end.checked_sub(TRANSFER) else {
         return original();
     };
     // Where the block belongs, and the bytes that were lost.
-    let (target, lost) = match grid.start.wrapping_neg() % 4 {
-        1 => (start.checked_sub(1), end - 1),
-        2 => (start.checked_sub(2), end - 2),
-        3 => (start.checked_add(1), start),
+    let (shift, lost) = match grid.start.wrapping_neg() % 4 {
+        1 => (-1_i8, end - 1),
+        2 => (-2, end - 2),
+        3 => (1, start),
         _ => return original(),
     };
 
+    let target = start.checked_add_signed(isize::from(shift));
     let Some(target) = target.filter(|&at| at >= grid.data && lost >= grid.data) else {
         return original();
     };
@@ -203,13 +230,19 @@ fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Vec<usize>) {
     // An odd distance is unmistakable, so make sure that the repair really helped.
     // Moving a block by 2 bytes only shifts the picture by one reading, which
     // is too subtle to check.
-    if target.abs_diff(start) == 1 {
+    if shift.abs() == 1 {
         let original = readings(&file[grid.data..]);
         if roughness(&original) <= roughness(&fixed) {
-            return (original, Vec::new());
+            return (original, None);
         }
     }
-    (fixed, vec![(lost - grid.data) / 2])
+    (
+        fixed,
+        Some(BlockRepair {
+            shift,
+            lost: (lost - grid.data) / 2,
+        }),
+    )
 }
 
 fn readings(bytes: &[u8]) -> Vec<u16> {
@@ -292,7 +325,7 @@ fn orientation_tag(tiff: &[u8]) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const SIDE: usize = 128;
@@ -305,7 +338,7 @@ mod tests {
     }
 
     /// Build an undamaged photo whose grid header starts at `start`.
-    fn photo(start: usize, raw: &[u16], orientation: u8) -> Vec<u8> {
+    pub fn photo(start: usize, raw: &[u16], orientation: u8) -> Vec<u8> {
         let mut file = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 34];
         file.extend(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
         file.extend([orientation, 0, 0, 0, 0, 0, 0]);
@@ -338,15 +371,18 @@ mod tests {
 
     /// Every reading must be exact, apart from the estimated ones.
     fn assert_matches(actual: &Thermal, raw: &[u16], estimated: usize) {
-        assert_eq!(actual.estimated, estimated);
+        assert_eq!(actual.estimated.len(), estimated);
         assert_eq!(actual.celsius.len(), raw.len());
-        let mut inexact = 0;
         for (i, (&a, &r)) in actual.celsius.iter().zip(raw).enumerate() {
             let e = to_celsius(r);
             assert!((a - e).abs() < 0.2, "reading {i}: {a} is not {e}");
-            inexact += usize::from((a - e).abs() > 1e-4);
+            if !actual
+                .estimated
+                .contains(&(i % actual.width, i / actual.width))
+            {
+                assert_eq!(a, e, "reading {i} should be exact");
+            }
         }
-        assert!(inexact <= estimated, "{inexact} readings are inexact");
     }
 
     #[test]
@@ -373,6 +409,7 @@ mod tests {
             // Near the end of a sector, the lost reading is the surplus one.
             let nothing_lost = start.is_multiple_of(4) || file.len() % SECTOR < 2;
             assert_matches(&thermal, &scene(), if nothing_lost { 1 } else { 2 });
+            assert_eq!(thermal.block_shift_bytes, [0, 1, -2, -1][start % 4]);
         }
     }
 
@@ -381,7 +418,35 @@ mod tests {
         for start in (58_880..58_880 + SECTOR).filter(|s| s % 4 != 2) {
             let thermal = Thermal::from_jpeg(&photo(start, &scene(), 1)).unwrap();
             assert_matches(&thermal, &scene(), 1);
+            assert_eq!(thermal.block_shift_bytes, 0);
         }
+    }
+
+    #[test]
+    fn reports_both_estimates_in_output_coordinates() {
+        // At this alignment the damaged block loses the reading at (121, 1).
+        let start = 58_881;
+        for (orientation, degrees, first, second) in [
+            (1, 0, (0, 0), (121, 1)),
+            (3, 180, (127, 127), (6, 126)),
+            (6, 90, (127, 0), (126, 121)),
+            (8, 270, (0, 127), (1, 6)),
+        ] {
+            let mut file = photo(start, &scene(), orientation);
+            damage(&mut file, start);
+            let grid = Thermal::from_jpeg(&file).unwrap();
+            assert_eq!(grid.rotation_degrees, degrees);
+            assert_eq!(grid.estimated, [first, second]);
+            assert_eq!(grid.block_shift_bytes, 1);
+        }
+    }
+
+    #[test]
+    fn rotates_estimates_on_a_rectangular_grid() {
+        let grid = Thermal::from_jpeg(&photo(100, &scene()[..SIDE * 2], 6)).unwrap();
+        assert_eq!((grid.width, grid.height), (2, SIDE));
+        assert_eq!(grid.estimated, [(1, 0)]);
+        assert_eq!(grid.at(0, 0), to_celsius(scene()[SIDE]));
     }
 
     #[test]

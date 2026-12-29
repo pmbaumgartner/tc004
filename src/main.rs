@@ -54,7 +54,7 @@ enum Command {
     Import {
         /// Where to put the photos [default: ~/Pictures/TC004-Mini]
         folder: Option<PathBuf>,
-        /// Also save each photo's temperatures as a TIFF
+        /// Also save a color TIFF with the full temperature grid embedded
         #[arg(long)]
         tiff: bool,
         #[command(flatten)]
@@ -62,7 +62,7 @@ enum Command {
         #[command(flatten)]
         connection: Connection,
     },
-    /// Save temperature TIFFs for photos that are already on this computer
+    /// Create color TIFFs with embedded temperatures from local photos
     Convert {
         /// Photos, or folders to search for photos
         #[arg(required = true)]
