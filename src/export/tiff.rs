@@ -144,11 +144,16 @@ fn color(celsius: f32, [min, max]: [f32; 2]) -> [u8; 3] {
 }
 
 fn taken_at(photo: &Path) -> Option<String> {
+    const FORMAT: &str = "%Y%m%d%H%M%S";
     let digits = photo.file_stem()?.to_str()?.strip_prefix("IR")?;
     if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let date = DateTime::strptime("%Y%m%d%H%M%S", digits).ok()?;
+    let date = DateTime::strptime(FORMAT, digits).ok()?;
+    // Jiff maps second 60 to 59. Only record an exact match.
+    if date.strftime(FORMAT).to_string() != digits {
+        return None;
+    }
     Some(date.strftime("%Y:%m:%d %H:%M:%S").to_string())
 }
 

@@ -142,11 +142,15 @@ fn omits_capture_time_for_unknown_or_invalid_dates() {
         "IR2026.jpeg",
         "IR20260229113713.jpeg",
         "IR20261229250101.jpeg",
+        "IR20261229111060.jpeg",
     ] {
         let bytes = tiff::encode(Path::new(name), b"abc", &sample()).unwrap();
         let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
-        assert!(decoder.find_tag(Tag::DateTime).unwrap().is_none());
-        assert!(decoder.find_tag(Tag::ExifDirectory).unwrap().is_none());
+        assert!(decoder.find_tag(Tag::DateTime).unwrap().is_none(), "{name}");
+        assert!(
+            decoder.find_tag(Tag::ExifDirectory).unwrap().is_none(),
+            "{name}"
+        );
     }
 }
 

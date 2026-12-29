@@ -57,8 +57,8 @@ launchctl bootout gui/$UID/tc004.watch
 rm ~/Library/LaunchAgents/tc004.watch.plist
 ```
 
-Problems appear as notifications and in `~/Library/Logs/tc004.log`. After installing a
-new version, run `launchctl kickstart -k gui/$UID/tc004.watch`.
+Problems appear as notifications and in `~/Library/Logs/tc004.log`. To restart
+the watcher, run `launchctl kickstart -k gui/$UID/tc004.watch`.
 
 `tc004 watch` stops the macOS camera service
 [without asking](#if-macos-is-using-the-camera) only when it can confirm the
@@ -99,16 +99,21 @@ temperature range, so the same color can mean different temperatures in two
 photos. The image description gives the range in degrees Celsius.
 
 Use `tc004 import --tiff` to convert while importing. Add `--csv` to either
-command for a separate table of temperatures rounded to two decimal places.
+command to save the temperature grid as a separate CSV file.
 
-Keep the original JPEG. It contains the camera's raw readings. Editing and
-re-saving either file in an image editor can remove the embedded data.
+The CSV has 128 rows and 128 comma-separated values per row, with no header.
+Rows run from top to bottom and columns from left to right, matching the
+TIFF. Each value is a temperature in degrees Celsius rounded to two decimal
+places. Estimated readings use the same format as measured readings.
+
+Keep the original JPEG. It contains the camera's raw readings. To move a TIFF,
+copy the file directly. Rewriting it with an image tool can keep the heatmap
+and its caption while dropping all the temperatures.
 
 Both commands check existing exports byte for byte against a fresh conversion.
 Matching files stay untouched. If a file differs, the command reports a failure
-and leaves it alone. This includes older TIFFs that contain only a temperature grid
-and files edited in another program. Use `--force` to replace the requested
-exports after saving any edits you want to keep. It never replaces an original JPEG.
+and leaves it alone. Use `--force` to replace the requested exports after saving
+any edits you want to keep. It never replaces an original JPEG.
 
 If two photos would produce the same output, rename one before converting.
 For example, `room.jpg` and `room.jpeg` both need `room.tiff`. Even with
@@ -116,29 +121,45 @@ For example, `room.jpg` and `room.jpeg` both need `room.tiff`. Even with
 
 ### Read the embedded temperatures
 
-The visible image is an 8-bit RGB heatmap. Each pixel corresponds to one
-reading in the first TIFF SubIFD (tag 330), a 32-bit floating-point image in
-degrees Celsius. Both images are already rotated upright. A reader that opens
-only the main image will see colors. To read the measurements and metadata
-with Python's `tifffile` package, use the embedded image.
+The main image is an 8-bit RGB heatmap. This is what
+`tifffile.imread("room.tiff")` returns. The first SubIFD (tag 330) holds the
+temperature grid as 32-bit floating-point values in degrees Celsius. Both
+images are upright and line up pixel for pixel.
+
+Install the Python packages with `python -m pip install tifffile numpy`.
+This example reads the full grid and excludes estimated pixels from the mean.
 
 ```python
 import json
+
+import numpy as np
 import tifffile
 
 with tifffile.TiffFile("room.tiff") as tif:
-    thermal = tif.pages[0].pages[0]
-    grid = thermal.asarray()
+    preview = tif.pages[0]
+    if not preview.subifds:
+        raise ValueError("Missing embedded grid. Reconvert the original JPEG.")
+    thermal = preview.pages[0]
     metadata = json.loads(thermal.description)
+    if metadata["schema_version"] != 2 or metadata["temperature_unit"] != "Celsius":
+        raise ValueError("Unsupported temperature metadata")
+    grid = thermal.asarray()
+    if grid.dtype != np.float32 or grid.shape != preview.shape[:2]:
+        raise ValueError("Expected one float32 temperature per preview pixel")
 
-print(grid.min(), grid.max(), metadata["temperature_unit"])
-print(metadata["estimated_pixels"])
+measured = np.ones(grid.shape, dtype=bool)
+for x, y in metadata["estimated_pixels"]:
+    measured[y, x] = False
+
+print("Mean of measured pixels (°C)", grid[measured].mean())
+print("Full range including estimates (°C)", grid.min(), grid.max())
 ```
 
 The main image has a readable caption and standard tags for the camera and
-software. For valid camera filenames such as `IR20261229111017.jpeg`, the
-capture time comes from the filename and is stored in EXIF `DateTimeOriginal`
-and TIFF `DateTime`. The camera supplies no time zone.
+software. For camera filenames such as `IR20261229111017.jpeg`, `tc004` reads
+the local capture time from the name and stores it in EXIF `DateTimeOriginal`
+and TIFF `DateTime`. The camera supplies no time zone. If the name lacks a
+valid date and time, `tc004` omits both tags.
 
 The SubIFD's `ImageDescription` holds one JSON document (schema version 2).
 It records the source filename, SHA-256 of the entire original JPEG, temperature
@@ -189,8 +210,7 @@ reads it. The code is in `src/mount.rs` and `src/disc.rs`.
 If `tc004` crashes, the drive stays in Finder but its photos stop opening. Eject it,
 or run `tc004` again to replace it. On macOS, `tc004` keeps two lock files in
 `~/Library/Application Support/tc004`. They coordinate imports and identify
-the exact image to eject after a crash. When upgrading from an older version,
-eject any existing drive and restart the watcher.
+the exact image to eject after a crash.
 
 ## Tested with
 
