@@ -48,7 +48,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Temperatures in degrees Celsius, row by row, turned the same way up as the photo.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Thermal {
     pub width: usize,
     pub height: usize,
@@ -107,15 +107,12 @@ impl Thermal {
         (self.at(x - 1, y - 1) + self.at(x, y - 1) + self.at(x - 1, y) + self.at(x, y)) / 4.0
     }
 
-    pub fn min(&self) -> f32 {
-        self.celsius.iter().copied().fold(f32::INFINITY, f32::min)
-    }
-
-    pub fn max(&self) -> f32 {
+    pub fn range(&self) -> [f32; 2] {
         self.celsius
             .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max)
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[min, max], &t| {
+                [min.min(t), max.max(t)]
+            })
     }
 
     /// Use the same mapping for the readings and the locations of estimates.
@@ -222,10 +219,11 @@ fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Option<BlockRepa
         return original();
     };
 
-    let mut fixed = file.to_vec();
+    let mut fixed = file[grid.data..].to_vec();
     let length = TRANSFER.min(file.len() - target);
-    fixed.copy_within(start..start + length, target);
-    let fixed = readings(&fixed[grid.data..]);
+    let offset = target - grid.data;
+    fixed[offset..offset + length].copy_from_slice(&file[start..start + length]);
+    let fixed = readings(&fixed);
 
     // An odd distance is unmistakable, so make sure that the repair really helped.
     // Moving a block by 2 bytes only shifts the picture by one reading, which

@@ -23,6 +23,10 @@ fn sample() -> Thermal {
     }
 }
 
+fn encode(name: &str, thermal: &Thermal) -> Vec<u8> {
+    tiff::encode(Path::new(name), b"abc", thermal, thermal.range()).unwrap()
+}
+
 // The decoder exposes SubIFD tags but only decodes pixels from main pages.
 // Point the header of a test copy at the grid to decode the full image.
 fn grid_decoder(mut bytes: Vec<u8>) -> Decoder<Cursor<Vec<u8>>> {
@@ -34,12 +38,7 @@ fn grid_decoder(mut bytes: Vec<u8>) -> Decoder<Cursor<Vec<u8>>> {
 
 #[test]
 fn tiff_shows_one_color_image_with_a_caption_and_standard_tags() {
-    let bytes = tiff::encode(
-        Path::new("private/IR20261229111017.jpeg"),
-        b"abc",
-        &sample(),
-    )
-    .unwrap();
+    let bytes = encode("private/IR20261229111017.jpeg", &sample());
     let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
     assert_eq!(decoder.dimensions().unwrap(), (3, 2));
     assert!(!decoder.more_images());
@@ -82,12 +81,7 @@ fn tiff_shows_one_color_image_with_a_caption_and_standard_tags() {
 
 #[test]
 fn subifd_keeps_exact_values_and_records_the_source_and_repairs() {
-    let bytes = tiff::encode(
-        Path::new("private/IR20261229111017.jpeg"),
-        b"abc",
-        &sample(),
-    )
-    .unwrap();
+    let bytes = encode("private/IR20261229111017.jpeg", &sample());
     let mut decoder = grid_decoder(bytes);
     assert_eq!(decoder.dimensions().unwrap(), (3, 2));
     assert!(!decoder.more_images());
@@ -127,7 +121,7 @@ fn subifd_keeps_exact_values_and_records_the_source_and_repairs() {
 #[test]
 fn tiff_preserves_unicode_filenames_in_ascii_json() {
     let name = "café \"🌡\".jpeg";
-    let bytes = tiff::encode(Path::new(name), b"abc", &sample()).unwrap();
+    let bytes = encode(name, &sample());
     let mut decoder = grid_decoder(bytes);
     let text = decoder.get_tag_ascii_string(Tag::ImageDescription).unwrap();
     assert!(text.is_ascii());
@@ -144,7 +138,7 @@ fn omits_capture_time_for_unknown_or_invalid_dates() {
         "IR20261229250101.jpeg",
         "IR20261229111060.jpeg",
     ] {
-        let bytes = tiff::encode(Path::new(name), b"abc", &sample()).unwrap();
+        let bytes = encode(name, &sample());
         let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
         assert!(decoder.find_tag(Tag::DateTime).unwrap().is_none(), "{name}");
         assert!(
@@ -158,7 +152,7 @@ fn omits_capture_time_for_unknown_or_invalid_dates() {
 fn flat_scene_uses_the_middle_color_and_preserves_negative_temperatures() {
     let mut scene = sample();
     scene.celsius.fill(-12.5);
-    let bytes = tiff::encode(Path::new("flat.jpg"), b"abc", &scene).unwrap();
+    let bytes = encode("flat.jpg", &scene);
     let mut main = Decoder::new(Cursor::new(&bytes)).unwrap();
     let DecodingResult::U8(rgb) = main.read_image().unwrap() else {
         panic!()
@@ -178,7 +172,7 @@ fn aligns_the_directory_and_all_external_values() {
         let mut scene = sample();
         scene.height = 3;
         scene.celsius.extend([0.0, 0.5, 1.0]);
-        let bytes = tiff::encode(Path::new(name), b"abc", &scene).unwrap();
+        let bytes = encode(name, &scene);
         let u16_at = |i| u16::from_ne_bytes(bytes[i..i + 2].try_into().unwrap());
         let u32_at = |i| u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap());
         let mut directories = vec![u32_at(4) as usize];
@@ -268,6 +262,32 @@ fn stale_csv_prevents_a_partial_export() {
     )
     .unwrap();
     assert!(export(&folder, &path, &jpeg, options).unwrap().is_none());
+}
+
+#[test]
+fn summarizes_only_when_at_least_one_export_is_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = Folder::open(dir.path()).unwrap();
+    let path = dir.path().join("a.jpeg");
+    let mut raw = [18_000; 256];
+    raw[1] = 16_000;
+    raw[255] = 19_200;
+    let jpeg = photo(100, &raw, 1);
+
+    // Write the CSV first, then add a TIFF alongside the matching CSV.
+    for tiff in [false, true] {
+        let options = Options {
+            tiff,
+            csv: true,
+            force: false,
+        };
+        let summary = export(&folder, &path, &jpeg, options).unwrap().unwrap();
+        assert_eq!(
+            (summary.min, summary.center, summary.max),
+            (-23.15, 8.1, 26.85)
+        );
+        assert!(export(&folder, &path, &jpeg, options).unwrap().is_none());
+    }
 }
 
 #[test]

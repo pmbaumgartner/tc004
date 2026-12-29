@@ -128,13 +128,13 @@ fn check_failures(failed: usize) -> Result<()> {
 
 /// Save a photo's temperatures beside it if asked to, and show a summary.
 fn export_photo(folder: &Folder, photo: &Path, bytes: &[u8], options: Options) -> Result<()> {
-    if let Some(thermal) = export::export(folder, photo, bytes, options)? {
+    if let Some(summary) = export::export(folder, photo, bytes, options)? {
         println!(
             "{}  center {}  max {}  min {}",
             photo.file_name().unwrap_or_default().to_string_lossy(),
-            degrees(thermal.center()),
-            degrees(thermal.max()),
-            degrees(thermal.min()),
+            degrees(summary.center),
+            degrees(summary.max),
+            degrees(summary.min),
         );
     }
     Ok(())

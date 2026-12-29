@@ -30,10 +30,14 @@ const INFERNO: [[u8; 3]; 11] = [
     [252, 255, 164],
 ];
 
-pub(super) fn encode(photo: &Path, jpeg: &[u8], thermal: &Thermal) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    photo: &Path,
+    jpeg: &[u8],
+    thermal: &Thermal,
+    range: [f32; 2],
+) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     let mut encoder = TiffEncoder::new(&mut out)?;
-    let range = [thermal.min(), thermal.max()];
     let metadata = description(photo, jpeg, thermal, range)?;
     let grid = write_grid(&mut encoder, thermal, &metadata)?;
 

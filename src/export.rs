@@ -3,6 +3,8 @@
 use crate::files::{self, Folder};
 use crate::thermal::Thermal;
 use anyhow::{Context, Result, ensure};
+use std::cell::LazyCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 mod tiff;
@@ -41,22 +43,31 @@ impl Options {
     }
 }
 
-/// Return the grid for the summary only if we wrote a new export.
+#[derive(Debug)]
+pub struct Summary {
+    pub center: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// Return a summary only if we wrote a new export.
 pub fn export(
     folder: &Folder,
     photo: &Path,
     jpeg: &[u8],
     options: Options,
-) -> Result<Option<Thermal>> {
+) -> Result<Option<Summary>> {
     if !options.tiff && !options.csv {
         return Ok(None);
     }
     let thermal = Thermal::from_jpeg(jpeg)?;
+    // Share the TIFF range with the summary. A matching CSV alone needs neither.
+    let range = LazyCell::new(|| thermal.range());
     let mut pending = Vec::new();
     for (format, path) in options.outputs(photo) {
         let name = path.file_name().context("missing file name")?;
         let bytes = match format {
-            Format::Tiff => tiff::encode(photo, jpeg, &thermal)?,
+            Format::Tiff => tiff::encode(photo, jpeg, &thermal, *range)?,
             Format::Csv => to_csv(&thermal).into_bytes(),
         };
         // Both formats are deterministic. Comparing the entire file also catches
@@ -84,14 +95,24 @@ pub fn export(
             .write(name, &bytes, None, options.force)
             .with_context(|| format!("could not write {}", path.display()))?;
     }
-    Ok(Some(thermal))
+    let [min, max] = *range;
+    Ok(Some(Summary {
+        center: thermal.center(),
+        min,
+        max,
+    }))
 }
 
 fn to_csv(thermal: &Thermal) -> String {
-    let mut out = String::new();
+    // Allow six bytes per typical reading, including its comma or newline.
+    let mut out = String::with_capacity(thermal.celsius.len() * 6);
     for row in thermal.celsius.chunks(thermal.width) {
-        let cells: Vec<String> = row.iter().map(|t| format!("{t:.2}")).collect();
-        out.push_str(&cells.join(","));
+        for (i, t) in row.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            write!(out, "{t:.2}").unwrap();
+        }
         out.push('\n');
     }
     out

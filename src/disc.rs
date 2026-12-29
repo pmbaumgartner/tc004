@@ -129,14 +129,21 @@ impl Disc {
         first..end.max(first)
     }
 
-    /// Read part of the disc, given the contents of each file in `files_in`.
-    pub fn read(&self, start: u64, length: usize, contents: &[impl AsRef<[u8]>]) -> Vec<u8> {
-        let mut out = vec![0; length];
-        overlay(&mut out, start, 0, &self.header);
-        for (i, content) in self.files_in(start, length).zip(contents) {
-            overlay(&mut out, start, self.files[i].0, content.as_ref());
+    /// Append a slice of the disc using the file indices returned by `files_in`.
+    pub fn append(
+        &self,
+        out: &mut Vec<u8>,
+        start: u64,
+        length: usize,
+        contents: &[(usize, impl AsRef<[u8]>)],
+    ) {
+        let offset = out.len();
+        out.resize(offset + length, 0);
+        let slice = &mut out[offset..];
+        overlay(slice, start, 0, &self.header);
+        for (i, content) in contents {
+            overlay(slice, start, self.files[*i].0, content.as_ref());
         }
-        out
     }
 }
 
@@ -419,8 +426,13 @@ mod tests {
         let disc = Disc::new("TC004 Mini", &files, DATE).unwrap();
         let size = disc.size() as usize;
         let read = |start: usize, length| {
-            let needed: Vec<_> = disc.files_in(start as u64, length).map(content).collect();
-            disc.read(start as u64, length, &needed)
+            let needed: Vec<_> = disc
+                .files_in(start as u64, length)
+                .map(|i| (i, content(i)))
+                .collect();
+            let mut out = Vec::new();
+            disc.append(&mut out, start as u64, length, &needed);
+            out
         };
         let whole = read(0, size);
         assert_eq!(&whole[16 * SECTOR + 40..][..12], b"TC004 Mini  ");

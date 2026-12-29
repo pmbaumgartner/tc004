@@ -47,9 +47,9 @@ pub async fn once(permission: Permission) -> Result<()> {
         println!("Keep this running. To finish, eject the drive or press Ctrl-C.");
     });
     match end.await? {
-        End::Ejected | End::Stopped => println!("Ejected. You can unplug the camera."),
+        End::Ejected(_) | End::Stopped => println!("Ejected. You can unplug the camera."),
         End::Import => println!("Ejected for import."),
-        End::Unplugged => println!("The camera was unplugged or turned off."),
+        End::Unplugged(_) => println!("The camera was unplugged or turned off."),
     }
     Ok(())
 }
@@ -76,10 +76,10 @@ impl Stop {
     }
 }
 
-/// Why the drive went away.
+/// Why the drive went away and which connection the watcher should skip.
 pub enum End {
-    Ejected,
-    Unplugged,
+    Ejected(Option<DeviceId>),
+    Unplugged(DeviceId),
     Stopped,
     Import,
 }
@@ -97,7 +97,8 @@ pub async fn mount(
             camera.unreadable
         );
     }
-    let connection = camera.connection;
+    // Opening the camera can reset USB, so take the connection ID after retries.
+    let connection = camera::connection();
     let source = Arc::new(Source::new(camera).await?);
     let result = async {
         clean_up(session).await?;
@@ -121,7 +122,7 @@ pub async fn mount(
         .into_inner()
         .camera;
     if let Err(error) = camera.close().await
-        && !matches!(result, Ok(End::Unplugged))
+        && !matches!(result, Ok(End::Unplugged(_)))
     {
         eprintln!("Warning: the camera did not disconnect cleanly: {error}");
     }
@@ -160,10 +161,12 @@ async fn wait(session: &Session, folder: &Path, connection: Option<DeviceId>) ->
     loop {
         sleep(Duration::from_secs(1)).await;
         if !is_mounted(folder).await {
-            return Ok(End::Ejected);
+            return Ok(End::Ejected(connection));
         }
-        if connection.is_some() && camera::connection() != connection {
-            return Ok(End::Unplugged);
+        if let Some(id) = connection
+            && camera::connection() != Some(id)
+        {
+            return Ok(End::Unplugged(id));
         }
         if session.import_requested()? {
             return Ok(End::Import);
@@ -344,13 +347,16 @@ impl Source {
         })
     }
 
-    async fn read(&self, start: u64, length: usize) -> Result<Vec<u8>> {
-        let mut contents = Vec::new();
-        for index in self.disc.files_in(start, length) {
+    async fn append(&self, reply: &mut Vec<u8>, start: u64, length: usize) -> Result<()> {
+        let files = self.disc.files_in(start, length);
+        let mut contents = Vec::with_capacity(files.len());
+        for index in files {
             // The camera can do only one thing at a time, so take turns.
-            contents.push(self.photos.lock().await.get(index).await?);
+            let photo = self.photos.lock().await.get(index).await?;
+            contents.push((index, photo));
         }
-        Ok(self.disc.read(start, length, &contents))
+        self.disc.append(reply, start, length, &contents);
+        Ok(())
     }
 }
 
@@ -440,25 +446,25 @@ async fn answer(mut stream: TcpStream, path: &str, source: &Source) -> io::Resul
             end - start
         )
         .into_bytes();
+        if !request.wants_body {
+            stream.write_all(&reply).await?;
+            continue;
+        }
         let mut at = start;
-        while request.wants_body && at < end {
+        while at < end {
             let length = (end - at).min(CHUNK);
-            match source.read(at, length as usize).await {
-                Ok(bytes) => reply.extend(bytes),
-                Err(error) => {
-                    eprintln!("Warning: {error:#}");
-                    if at == start {
-                        return refuse(&mut stream, "500 Internal Server Error").await;
-                    }
-                    // Too late to say so, but closing early shows that it failed.
-                    return Ok(());
+            if let Err(error) = source.append(&mut reply, at, length as usize).await {
+                eprintln!("Warning: {error:#}");
+                if at == start {
+                    return refuse(&mut stream, "500 Internal Server Error").await;
                 }
+                // Too late to say so, but closing early shows that it failed.
+                return Ok(());
             }
             stream.write_all(&reply).await?;
             reply.clear();
             at += length;
         }
-        stream.write_all(&reply).await?;
     }
     Ok(())
 }
@@ -530,7 +536,8 @@ mod tests {
     #[tokio::test]
     async fn serves_the_disc_over_http() {
         let folder = tempfile::tempdir().unwrap();
-        let photo: Vec<u8> = (0..70_000_u32).map(|i| (i % 251) as u8).collect();
+        // Cross a response chunk boundary and leave padding after the photo.
+        let photo: Vec<u8> = (0..CHUNK + 70_000).map(|i| (i % 251) as u8).collect();
         std::fs::create_dir(folder.path().join("IR202612")).unwrap();
         std::fs::write(folder.path().join("IR202612/a.jpeg"), &photo).unwrap();
 
@@ -557,7 +564,13 @@ mod tests {
 
             let (_, whole) = ask("GET /secret/x.iso HTTP/1.1\r\n\r\n").await;
             assert_eq!(whole.len() as u64, size);
-            assert!(whole.windows(photo.len()).any(|w| w == photo));
+            let end = 131_072 + photo.len();
+            assert!(whole[131_072..end] == photo);
+            assert!(whole[end..].iter().all(|&byte| byte == 0));
+
+            let range = "GET /secret/x.iso HTTP/1.1\r\nRange: bytes=131069-\r\n\r\n";
+            let (_, body) = ask(range).await;
+            assert!(body == whole[131_069..]);
 
             // Two requests on one connection, as macOS does.
             let one = "GET /secret/x.iso HTTP/1.1\r\nrange: bytes=131072-131081\r\n\r\n";

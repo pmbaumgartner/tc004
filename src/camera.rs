@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use jiff::{civil, tz::TimeZone};
 use mtp_rs::mtp::{DateTime, Error, MtpDevice, ObjectHandle, ObjectInfo, Storage};
 use mtp_rs::ptp::PtpDevice;
-use nusb::{DeviceId, DeviceInfo, MaybeFuture};
+use nusb::{DeviceInfo, MaybeFuture};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -27,8 +27,6 @@ pub struct Camera {
     pub items: Vec<Item>,
     /// Objects omitted because the camera could not supply their metadata.
     pub unreadable: usize,
-    /// This USB connection. It changes when the camera is plugged in again.
-    pub connection: Option<DeviceId>,
 }
 
 pub struct Item {
@@ -138,9 +136,7 @@ impl Camera {
             .open_by_location(location)
             .await
             .context("could not open the camera")?;
-        let mut camera = Self::with_device(device).await?;
-        camera.connection = usb_device().map(|d| d.id());
-        Ok(camera)
+        Self::with_device(device).await
     }
 
     async fn with_device(device: MtpDevice) -> Result<Self> {
@@ -164,7 +160,6 @@ impl Camera {
             storages,
             items,
             unreadable,
-            connection: None,
         })
     }
 
@@ -192,7 +187,7 @@ fn usb_device() -> Option<DeviceInfo> {
 
 /// The current USB connection, if the camera is plugged in and on.
 #[cfg(target_os = "macos")]
-pub fn connection() -> Option<DeviceId> {
+pub fn connection() -> Option<nusb::DeviceId> {
     usb_device().map(|d| d.id())
 }
 

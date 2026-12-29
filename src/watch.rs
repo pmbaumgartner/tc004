@@ -31,18 +31,18 @@ pub async fn watch() -> Result<()> {
         let mut busy = false;
         if connection.is_some() && connection != done {
             match show(&mut stop).await {
-                Ok((End::Stopped, _)) => return Ok(()),
-                Ok((End::Import, _)) => {
+                Ok(End::Stopped) => return Ok(()),
+                Ok(End::Import) => {
                     done = None;
                     continue;
                 }
-                Ok((End::Ejected, shown)) => {
+                Ok(End::Ejected(shown)) => {
                     log("Ejected. Waiting for the camera to be plugged in again.");
                     done = shown;
                 }
-                Ok((End::Unplugged, shown)) => {
+                Ok(End::Unplugged(shown)) => {
                     log("The camera was unplugged or turned off.");
-                    done = shown;
+                    done = Some(shown);
                 }
                 Err(error) if error.is::<Busy>() => {
                     busy = true;
@@ -56,7 +56,7 @@ pub async fn watch() -> Result<()> {
                     // settle, so that it does not count as plugging the camera in.
                     sleep(RETRY).await;
                     done = camera::connection();
-                    if connection.is_some() && done.is_some() {
+                    if done.is_some() {
                         complain(&error).await;
                     } else {
                         log(&format!("The camera went away: {error:#}"));
@@ -72,11 +72,11 @@ pub async fn watch() -> Result<()> {
     }
 }
 
-/// Show the camera until something ends it. Also returns the connection that was used.
-async fn show(stop: &mut Stop) -> Result<(End, Option<nusb::DeviceId>)> {
+/// Show the camera until something ends it.
+async fn show(stop: &mut Stop) -> Result<End> {
     let mut session = Session::mount()?;
     let camera = Camera::open(Permission::UnlessShared).await?;
-    let (connection, count) = (camera.connection, camera.items.len());
+    let count = camera.items.len();
     let end = mount::mount(&mut session, camera, stop, |folder| {
         log(&format!(
             "Showing {count} photo(s) at {}.",
@@ -87,11 +87,11 @@ async fn show(stop: &mut Stop) -> Result<(End, Option<nusb::DeviceId>)> {
     if matches!(end, End::Import) {
         log("Ejected for import. Waiting for it to finish.");
         tokio::select! {
-            () = stop.requested() => return Ok((End::Stopped, connection)),
+            () = stop.requested() => return Ok(End::Stopped),
             result = session.wait_for_import() => result?,
         }
     }
-    Ok((end, connection))
+    Ok(end)
 }
 
 /// Wait until any USB device is plugged in or unplugged.
