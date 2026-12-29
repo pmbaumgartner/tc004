@@ -1,10 +1,10 @@
 //! Writes temperature grids next to their photos.
 
+use crate::files::{self, Folder};
 use crate::thermal::Thermal;
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{Cursor, ErrorKind};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tiff::encoder::{TiffEncoder, colortype::Gray32Float};
 use tiff::tags::Tag;
@@ -16,42 +16,51 @@ pub struct Options {
     pub force: bool,
 }
 
-/// Save the photo's temperatures beside it in the chosen formats. Returns the files written.
-pub fn export(photo: &Path, thermal: &Thermal, options: Options) -> Result<Vec<PathBuf>> {
-    let mut written = Vec::new();
-    let mut save = |extension: &str, make: &dyn Fn() -> Result<Vec<u8>>| -> Result<()> {
-        let path = photo.with_extension(extension);
-        if options.force || !path.try_exists()? {
-            write_whole(&path, &make()?)?;
-            written.push(path);
-        }
-        Ok(())
-    };
-    if options.tiff {
-        save("tiff", &|| to_tiff(photo, thermal))?;
-    }
-    if options.csv {
-        save("csv", &|| Ok(to_csv(thermal).into_bytes()))?;
-    }
-    Ok(written)
+enum Format {
+    Tiff,
+    Csv,
 }
 
-/// Write to a temporary name first, so that a crash never leaves half a file.
-pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut name = path.file_name().context("missing file name")?.to_owned();
-    name.push(".part");
-    let part = path.with_file_name(name);
-    let result = fs::write(&part, bytes).and_then(|()| fs::rename(&part, path));
-    if let Err(error) = result {
-        match fs::remove_file(&part) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                eprintln!("Could not remove {}: {e}", part.display());
-            }
-            _ => {}
-        }
-        return Err(error).with_context(|| format!("could not write {}", path.display()));
+impl Options {
+    fn outputs(self, photo: &Path) -> impl Iterator<Item = (Format, PathBuf)> {
+        [
+            self.tiff
+                .then(|| (Format::Tiff, photo.with_extension("tiff"))),
+            self.csv.then(|| (Format::Csv, photo.with_extension("csv"))),
+        ]
+        .into_iter()
+        .flatten()
     }
-    Ok(())
+
+    /// Protect every input, including when --force is set.
+    pub fn check_paths<'a>(self, photos: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+        if !self.tiff && !self.csv {
+            return Ok(());
+        }
+        files::unique(photos.into_iter().flat_map(|photo| {
+            std::iter::once(photo.to_owned()).chain(self.outputs(photo).map(|(_, path)| path))
+        }))
+    }
+}
+
+/// Return whether anything was written.
+pub fn export(folder: &Folder, photo: &Path, thermal: &Thermal, options: Options) -> Result<bool> {
+    let mut written = false;
+    for (format, path) in options.outputs(photo) {
+        let name = path.file_name().context("missing file name")?;
+        if folder.size(name)?.is_some() && !options.force {
+            continue;
+        }
+        let bytes = match format {
+            Format::Tiff => to_tiff(photo, thermal)?,
+            Format::Csv => to_csv(thermal).into_bytes(),
+        };
+        folder
+            .write(name, &bytes, None, options.force)
+            .with_context(|| format!("could not write {}", path.display()))?;
+        written = true;
+    }
+    Ok(written)
 }
 
 fn to_tiff(photo: &Path, thermal: &Thermal) -> Result<Vec<u8>> {

@@ -1,14 +1,13 @@
 //! Reads photos from the camera over USB. Nothing here writes to the camera.
 
-use crate::blocker::{self, Blocker, Busy, Permission};
-use crate::export::write_whole;
+use crate::blocker::{self, Permission};
+use crate::files;
 use anyhow::{Context, Result, bail};
 use jiff::{civil, tz::TimeZone};
 use mtp_rs::mtp::{DateTime, Error, MtpDevice, ObjectHandle, ObjectInfo, Storage};
 use mtp_rs::ptp::PtpDevice;
 use nusb::{DeviceId, DeviceInfo, MaybeFuture};
 use std::collections::HashMap;
-use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::time::sleep;
@@ -26,6 +25,8 @@ pub struct Camera {
     device: MtpDevice,
     storages: Vec<Storage>,
     pub items: Vec<Item>,
+    /// Objects omitted because the camera could not supply their metadata.
+    pub unreadable: usize,
     /// This USB connection. It changes when the camera is plugged in again.
     pub connection: Option<DeviceId>,
 }
@@ -44,13 +45,6 @@ impl Item {
     pub fn modified(&self) -> Option<SystemTime> {
         local_time(&self.modified?)
     }
-}
-
-pub enum Outcome {
-    Copied,
-    AlreadyThere,
-    /// A file with this name but another size exists. It was left alone.
-    Conflict,
 }
 
 impl Camera {
@@ -81,22 +75,11 @@ impl Camera {
                 }
                 continue;
             }
-            match blocker::find(USB_NAME) {
-                Some(Blocker::Program(name)) => bail!(Busy(format!(
-                    "{name} is using the camera. Quit it, or eject the camera in Finder, \
-                     and try again"
-                ))),
-                Some(Blocker::CameraService { pid, shared }) => {
-                    blocker::may_stop_service(permission, shared)?;
-                    if matches!(permission, Permission::Ask) {
-                        permission = Permission::Always;
-                    }
-                    blocker::stop_service(pid)?;
-                    // Reconnect at once: macOS restarts the service about a second later.
-                    sleep(Duration::from_millis(100)).await;
-                }
-                // It was released just now, or this is not macOS.
-                None => sleep(Duration::from_millis(500)).await,
+            if blocker::release(USB_NAME, &mut permission).await? {
+                // Reconnect at once: macOS restarts the service about a second later.
+                sleep(Duration::from_millis(100)).await;
+            } else {
+                sleep(Duration::from_millis(500)).await;
             }
         }
     }
@@ -161,15 +144,26 @@ impl Camera {
     }
 
     async fn with_device(device: MtpDevice) -> Result<Self> {
-        let storages = device
-            .storages()
-            .await
-            .context("could not read the camera's storage")?;
-        let items = list(&storages).await?;
+        let inventory = async {
+            let storages = device
+                .storages()
+                .await
+                .context("could not read the camera's storage")?;
+            let (items, unreadable) = list(&storages).await?;
+            anyhow::Ok((storages, items, unreadable))
+        };
+        let (storages, items, unreadable) = match inventory.await {
+            Ok(listing) => listing,
+            Err(error) => {
+                let _ = device.close().await;
+                return Err(error);
+            }
+        };
         Ok(Self {
             device,
             storages,
             items,
+            unreadable,
             connection: None,
         })
     }
@@ -189,30 +183,6 @@ impl Camera {
         }
         Ok(bytes)
     }
-
-    /// Copy one file unless it is already there.
-    pub async fn copy(&self, item: &Item, target: &Path) -> Result<Outcome> {
-        if let Ok(existing) = fs::symlink_metadata(target) {
-            return Ok(if existing.len() == item.size {
-                Outcome::AlreadyThere
-            } else {
-                Outcome::Conflict
-            });
-        }
-        let bytes = self.download(item).await?;
-        if let Some(folder) = target.parent() {
-            fs::create_dir_all(folder)
-                .with_context(|| format!("could not create {}", folder.display()))?;
-        }
-        write_whole(target, &bytes)?;
-        if let Some(time) = item.modified() {
-            File::options()
-                .write(true)
-                .open(target)?
-                .set_modified(time)?;
-        }
-        Ok(Outcome::Copied)
-    }
 }
 
 fn usb_device() -> Option<DeviceInfo> {
@@ -224,12 +194,6 @@ fn usb_device() -> Option<DeviceInfo> {
 #[cfg(target_os = "macos")]
 pub fn connection() -> Option<DeviceId> {
     usb_device().map(|d| d.id())
-}
-
-/// Whether another program holds the camera.
-#[cfg(target_os = "macos")]
-pub fn is_taken() -> bool {
-    matches!(blocker::find(USB_NAME), Some(Blocker::Program(_)))
 }
 
 /// Add advice to errors that the user can do something about.
@@ -249,19 +213,15 @@ fn explain(error: anyhow::Error) -> anyhow::Error {
     error.context(advice)
 }
 
-async fn list(storages: &[Storage]) -> Result<Vec<Item>> {
+async fn list(storages: &[Storage]) -> Result<(Vec<Item>, usize)> {
+    let mut unreadable = 0;
     let mut items = Vec::new();
     for (index, storage) in storages.iter().enumerate() {
         let found = storage
             .collect_objects_recursive(None)
             .await
             .context("could not list the photos")?;
-        if !found.skipped.is_empty() {
-            eprintln!(
-                "Warning: the camera could not describe {} file(s).",
-                found.skipped.len()
-            );
-        }
+        unreadable += found.skipped.len();
         let folders: HashMap<ObjectHandle, &ObjectInfo> = found
             .objects
             .iter()
@@ -279,7 +239,8 @@ async fn list(storages: &[Storage]) -> Result<Vec<Item>> {
         }
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(items)
+    files::unique(items.iter().map(|item| item.path.clone()))?;
+    Ok((items, unreadable))
 }
 
 fn relative_path(
@@ -331,59 +292,38 @@ pub mod tests {
     use mtp_rs::virtual_device::{VirtualDeviceConfig, VirtualStorageConfig};
 
     pub async fn simulated(files: &Path) -> Camera {
+        simulate(&[files], &[]).await.unwrap()
+    }
+
+    pub async fn simulate(stores: &[&Path], unreadable: &[&str]) -> Result<Camera> {
         let config = VirtualDeviceConfig {
-            storages: vec![VirtualStorageConfig {
-                description: "storage".into(),
-                capacity: 1 << 29,
-                backing_dir: files.to_owned(),
-                read_only: true,
-            }],
+            storages: stores
+                .iter()
+                .enumerate()
+                .map(|(i, path)| VirtualStorageConfig {
+                    description: format!("storage {i}"),
+                    capacity: 1 << 29,
+                    backing_dir: path.to_path_buf(),
+                    read_only: true,
+                })
+                .collect(),
+            undescribable_objects: unreadable.iter().map(|s| (*s).to_owned()).collect(),
             watch_backing_dirs: false,
             ..Default::default()
         };
-        let device = MtpDevice::builder().open_virtual(config).await.unwrap();
-        Camera::with_device(device).await.unwrap()
+        let device = MtpDevice::builder().open_virtual(config).await?;
+        Camera::with_device(device).await
     }
 
     #[tokio::test]
-    async fn copies_new_files_and_never_overwrites() {
-        let (source, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for name in ["IR202612/b.jpeg", "IR202507/a.jpeg"] {
-            let path = source.path().join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, name).unwrap();
+    async fn refuses_duplicate_paths_across_stores_before_mount_or_import() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        for dir in [&a, &b] {
+            std::fs::write(dir.path().join("a.jpeg"), b"photo").unwrap();
         }
-        let camera = simulated(source.path()).await;
-        let paths: Vec<_> = camera.items.iter().map(|i| i.path.clone()).collect();
-        assert_eq!(
-            paths,
-            [Path::new("IR202507/a.jpeg"), Path::new("IR202612/b.jpeg")]
-        );
-
-        let item = &camera.items[0];
-        let copy = target.path().join(&item.path);
-        assert!(matches!(
-            camera.copy(item, &copy).await,
-            Ok(Outcome::Copied)
-        ));
-        assert_eq!(fs::read(&copy).unwrap(), b"IR202507/a.jpeg");
-        assert_eq!(
-            fs::metadata(&copy).unwrap().modified().ok(),
-            item.modified()
-        );
-        assert!(matches!(
-            camera.copy(item, &copy).await,
-            Ok(Outcome::AlreadyThere)
-        ));
-
-        fs::write(&copy, "mine").unwrap();
-        assert!(matches!(
-            camera.copy(item, &copy).await,
-            Ok(Outcome::Conflict)
-        ));
-        assert_eq!(fs::read(&copy).unwrap(), b"mine");
-        // No temporary files are left behind.
-        assert_eq!(fs::read_dir(copy.parent().unwrap()).unwrap().count(), 1);
+        let error = simulate(&[a.path(), b.path()], &[]).await.err().unwrap();
+        assert!(error.to_string().contains("a.jpeg"));
     }
 
     #[test]

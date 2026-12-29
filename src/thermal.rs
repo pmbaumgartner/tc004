@@ -185,15 +185,15 @@ fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Vec<usize>) {
     };
     // Where the block belongs, and the bytes that were lost.
     let (target, lost) = match grid.start.wrapping_neg() % 4 {
-        1 => (start - 1, end - 1..end),
-        2 => (start - 2, end - 2..end),
-        3 => (start + 1, start..start + 1),
+        1 => (start.checked_sub(1), end - 1),
+        2 => (start.checked_sub(2), end - 2),
+        3 => (start.checked_add(1), start),
         _ => return original(),
     };
 
-    if target < grid.data {
+    let Some(target) = target.filter(|&at| at >= grid.data && lost >= grid.data) else {
         return original();
-    }
+    };
 
     let mut fixed = file.to_vec();
     let length = TRANSFER.min(file.len() - target);
@@ -209,7 +209,7 @@ fn undo_misplaced_block(file: &[u8], grid: &Grid) -> (Vec<u16>, Vec<usize>) {
             return (original, Vec::new());
         }
     }
-    (fixed, vec![(lost.start - grid.data) / 2])
+    (fixed, vec![(lost - grid.data) / 2])
 }
 
 fn readings(bytes: &[u8]) -> Vec<u16> {
@@ -352,6 +352,16 @@ mod tests {
     #[test]
     fn converts_to_celsius() {
         assert!((to_celsius(0x4914) - 19.1625).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skips_a_repair_that_would_start_before_the_file() {
+        let raw = &scene()[..SIDE * 126];
+        for start in [66, 67] {
+            let file = photo(start, raw, 1);
+            assert_eq!(file.len() / SECTOR * SECTOR, TRANSFER);
+            assert_matches(&Thermal::from_jpeg(&file).unwrap(), raw, 1);
+        }
     }
 
     #[test]

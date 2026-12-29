@@ -61,8 +61,8 @@ Problems appear as notifications and in `~/Library/Logs/tc004.log`. After instal
 new version, run `launchctl kickstart -k gui/$UID/tc004.watch`.
 
 `tc004 watch` stops the macOS camera service
-[without asking](#if-macos-is-using-the-camera), but never while the service is using
-another USB camera too.
+[without asking](#if-macos-is-using-the-camera) only when it can confirm the
+service holds just this camera. If it cannot tell, it waits and tries again.
 
 ## Copy all photos at once
 
@@ -71,11 +71,18 @@ tc004 import
 ```
 
 New photos go to `~/Pictures/TC004-Mini`, in the same month folders as on the camera.
-Files you already have are never overwritten. If an import is interrupted, run it again
-to continue.
+Existing photos are never overwritten. For a file of the same size, `tc004` reads
+the photo from the camera again and compares the contents before skipping it.
+If an import is interrupted, run it again to continue.
 
-Only one program can use the camera, so this ejects the drive first. If `tc004 watch` is
-running, the drive comes back afterwards.
+If a photo differs from your copy or the camera cannot list an item, the import
+keeps the readable photos and reports a failure. The importer refuses to follow
+links in the camera's month folders. If two camera files have the same path,
+`tc004` reports the conflict before mounting or copying.
+
+Only one program can use the camera, so this ejects the drive first. If `tc004 watch`
+ejected the drive for this import, it brings the drive back afterwards. A drive
+you ejected yourself stays ejected.
 
 ## Get the temperatures
 
@@ -88,6 +95,10 @@ tc004 convert ~/Pictures/TC004-Mini
 
 Add `--csv` to save a CSV file as well, or `--force` to replace earlier TIFF and CSV
 files. To do it while importing, use `tc004 import --tiff`.
+
+If two photos would produce the same output, rename one before converting.
+For example, `room.jpg` and `room.jpeg` both need `room.tiff`. Even with
+`--force`, the command rejects this conflict before writing anything.
 
 - **JPEG:** the original photo. Keep it, because it holds the raw data. Editing or
   re-saving it usually removes the temperatures.
@@ -125,7 +136,10 @@ only this Mac can reach, and offers a CD image (ISO 9660) that it makes up as ma
 reads it. The code is in `src/mount.rs` and `src/disc.rs`.
 
 If `tc004` crashes, the drive stays in Finder but its photos stop opening. Eject it,
-or run `tc004` again to replace it.
+or run `tc004` again to replace it. On macOS, `tc004` keeps two lock files in
+`~/Library/Application Support/tc004`. They coordinate imports and identify
+the exact image to eject after a crash. When upgrading from an older version,
+eject any existing drive and restart the watcher.
 
 ## Tested with
 

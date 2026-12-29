@@ -1,23 +1,26 @@
+mod batch;
 mod blocker;
 mod camera;
+mod command;
 #[cfg(target_os = "macos")]
 mod disc;
 mod export;
+mod files;
 #[cfg(target_os = "macos")]
 mod mount;
+#[cfg(target_os = "macos")]
+mod session;
 mod thermal;
 #[cfg(target_os = "macos")]
 mod watch;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use blocker::Permission;
-use camera::{Camera, Outcome};
+use camera::Camera;
 use clap::{Args, Parser, Subcommand};
 use export::Options;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use thermal::{Error as ThermalError, Thermal};
 
 /// Show the photos on a TOPDON TC004 Mini thermal camera in Finder.
 ///
@@ -46,7 +49,8 @@ enum Command {
     Watch,
     /// Copy all new photos from the camera to a folder
     ///
-    /// Nothing on the camera is changed. Photos you already have are skipped.
+    /// Nothing on the camera is changed. Existing photos are checked byte for byte.
+    /// Files that differ are left alone and reported as conflicts.
     Import {
         /// Where to put the photos [default: ~/Pictures/TC004-Mini]
         folder: Option<PathBuf>,
@@ -119,7 +123,7 @@ fn main() -> ExitCode {
             output,
             connection,
         } => import(folder, connection.permission(), output.options(tiff)),
-        Command::Convert { paths, output } => convert(&paths, output.options(true)),
+        Command::Convert { paths, output } => batch::convert(&paths, output.options(true)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -133,7 +137,7 @@ fn main() -> ExitCode {
 #[cfg(target_os = "macos")]
 #[tokio::main(flavor = "current_thread")]
 async fn mount(permission: Permission) -> Result<()> {
-    mount::once(Camera::open(permission).await?).await
+    mount::once(permission).await
 }
 
 #[cfg(target_os = "macos")]
@@ -149,7 +153,7 @@ fn watch() -> Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn mount(_permission: Permission) -> Result<()> {
-    bail!(
+    anyhow::bail!(
         "this works only on macOS. Look for the camera in your file manager, \
          or copy the photos with `tc004 import`."
     )
@@ -158,16 +162,7 @@ fn mount(_permission: Permission) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn import(folder: Option<PathBuf>, permission: Permission, options: Options) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let paused = watch::pause().await?;
-    let result = copy_all(folder, permission, options).await;
-    #[cfg(target_os = "macos")]
-    if paused {
-        watch::resume().await?;
-    }
-    result
-}
-
-async fn copy_all(folder: Option<PathBuf>, permission: Permission, options: Options) -> Result<()> {
+    let _session = mount::for_import().await?;
     let folder = match folder {
         Some(folder) => folder,
         None => std::env::home_dir()
@@ -177,123 +172,9 @@ async fn copy_all(folder: Option<PathBuf>, permission: Permission, options: Opti
     };
     let camera = Camera::open(permission).await?;
 
-    let (mut copied, mut skipped, mut failed) = (0, 0, 0);
-    for item in &camera.items {
-        let target = folder.join(&item.path);
-        let result = match camera.copy(item, &target).await {
-            Ok(Outcome::Copied) => {
-                copied += 1;
-                export_photo(&target, options)
-            }
-            Ok(Outcome::AlreadyThere) => {
-                skipped += 1;
-                export_photo(&target, options)
-            }
-            Ok(Outcome::Conflict) => Err(anyhow::anyhow!(
-                "a different file with this name already exists, so it was left alone"
-            )),
-            // Later photos would fail too. Finished ones are skipped next time.
-            Err(error) if error.is::<mtp_rs::mtp::Error>() => {
-                return Err(error.context(format!(
-                    "lost contact with the camera after {copied} new photo(s). \
-                     Run the command again to continue"
-                )));
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            failed += 1;
-            eprintln!("{}: {error:#}", target.display());
-        }
-    }
+    let result = batch::copy_all(&camera, &folder, options).await;
     if let Err(error) = camera.close().await {
         eprintln!("Warning: the camera did not disconnect cleanly: {error}");
     }
-
-    println!(
-        "Copied {copied} new photo(s) to {}. {skipped} were already there.",
-        folder.display()
-    );
-    check_failures(failed)
-}
-
-fn convert(paths: &[PathBuf], options: Options) -> Result<()> {
-    let (mut converted, mut without_data, mut failed) = (0, 0, 0);
-    for path in paths {
-        let is_folder = path.is_dir();
-        let photos = if is_folder {
-            photos_in(path)?
-        } else {
-            vec![path.clone()]
-        };
-        for photo in photos {
-            match export_photo(&photo, options) {
-                Ok(()) => converted += 1,
-                // Folders often hold other pictures too.
-                Err(error) if is_folder && error.is::<ThermalError>() => without_data += 1,
-                Err(error) => {
-                    failed += 1;
-                    eprintln!("{}: {error:#}", photo.display());
-                }
-            }
-        }
-    }
-    println!("Read temperatures from {converted} photo(s).");
-    if without_data > 0 {
-        println!("Ignored {without_data} picture(s) without temperature data.");
-    }
-    check_failures(failed)
-}
-
-fn check_failures(failed: usize) -> Result<()> {
-    if failed > 0 {
-        bail!("{failed} photo(s) had problems");
-    }
-    Ok(())
-}
-
-/// Save a photo's temperatures beside it if asked to, and show a summary.
-fn export_photo(photo: &Path, options: Options) -> Result<()> {
-    if !options.tiff && !options.csv {
-        return Ok(());
-    }
-    let thermal = Thermal::from_jpeg(&fs::read(photo)?)?;
-    if !export::export(photo, &thermal, options)?.is_empty() {
-        println!(
-            "{}  center {}  max {}  min {}",
-            photo.file_name().unwrap_or_default().to_string_lossy(),
-            degrees(thermal.center()),
-            degrees(thermal.max()),
-            degrees(thermal.min()),
-        );
-    }
-    Ok(())
-}
-
-fn degrees(celsius: f32) -> String {
-    format!("{celsius:.1}°C ({:.1}°F)", celsius * 1.8 + 32.0)
-}
-
-/// Find JPEGs in a folder and its subfolders, without following links.
-fn photos_in(folder: &Path) -> Result<Vec<PathBuf>> {
-    let mut photos = Vec::new();
-    let mut folders = vec![folder.to_owned()];
-    while let Some(folder) = folders.pop() {
-        let entries = fs::read_dir(&folder)
-            .with_context(|| format!("could not open {}", folder.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let (path, kind) = (entry.path(), entry.file_type()?);
-            let is_jpeg = path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpeg") || e.eq_ignore_ascii_case("jpg"));
-            if kind.is_dir() {
-                folders.push(path);
-            } else if kind.is_file() && is_jpeg {
-                photos.push(path);
-            }
-        }
-    }
-    photos.sort();
-    Ok(photos)
+    result
 }

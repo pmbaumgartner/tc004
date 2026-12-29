@@ -5,12 +5,15 @@
 //! a photo is fetched when something opens it. This needs no extra software, and
 //! Finder treats the result like any other drive.
 
+use crate::blocker::Permission;
 use crate::camera::{self, Camera};
+use crate::command::run;
 use crate::disc::{self, Disc, File};
+use crate::session::Session;
 use anyhow::{Context, Result, bail};
 use nusb::DeviceId;
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -19,9 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 const LABEL: &str = "TC004 Mini";
@@ -33,16 +36,19 @@ const KEEP: usize = 64 << 20;
 const CHUNK: u64 = 1 << 20;
 
 /// Show the camera in Finder once, and explain how to finish.
-pub async fn once(camera: Camera) -> Result<()> {
+pub async fn once(permission: Permission) -> Result<()> {
+    let mut session = Session::mount()?;
+    let camera = Camera::open(permission).await?;
     let count = camera.items.len();
     let mut stop = Stop::new()?;
-    let end = mount(camera, &mut stop, |folder| {
+    let end = mount(&mut session, camera, &mut stop, |folder| {
         println!("Finder now shows {count} photo(s) on the drive \"{LABEL}\".");
         println!("Location: {}", folder.display());
         println!("Keep this running. To finish, eject the drive or press Ctrl-C.");
     });
     match end.await? {
         End::Ejected | End::Stopped => println!("Ejected. You can unplug the camera."),
+        End::Import => println!("Ejected for import."),
         End::Unplugged => println!("The camera was unplugged or turned off."),
     }
     Ok(())
@@ -75,38 +81,62 @@ pub enum End {
     Ejected,
     Unplugged,
     Stopped,
+    Import,
 }
 
 /// Show the camera in Finder until something ends it. Calls `ready` with its folder.
-pub async fn mount(camera: Camera, stop: &mut Stop, ready: impl FnOnce(&Path)) -> Result<End> {
+pub async fn mount(
+    session: &mut Session,
+    camera: Camera,
+    stop: &mut Stop,
+    ready: impl FnOnce(&Path),
+) -> Result<End> {
+    if camera.unreadable > 0 {
+        eprintln!(
+            "Warning: the camera could not describe {} item(s).",
+            camera.unreadable
+        );
+    }
     let connection = camera.connection;
-    let source = Arc::new(Source::new(camera)?);
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    // Other accounts on this Mac can reach the server too, so make the path a secret.
-    let path = format!("/{}/{IMAGE}", secret()?);
-    let url = format!("http://{}{path}", listener.local_addr()?);
-    tokio::spawn(serve(listener, path, source.clone()));
+    let source = Arc::new(Source::new(camera).await?);
+    let result = async {
+        clean_up(session).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        // Other accounts on this Mac can reach the server too, so make the path a secret.
+        let path = format!("/{}/{IMAGE}", secret()?);
+        let url = format!("http://{}{path}", listener.local_addr()?);
+        session.record(&url)?;
+        serve(listener, path, &source, async {
+            let result = show(session, &url, connection, stop, ready).await;
+            clean_up(session).await?;
+            result
+        })
+        .await
+    }
+    .await;
 
-    // Only one program can hold the camera, and that is us. Any other disc of ours
-    // was left behind by a crash.
-    detach(is_ours).await;
-    let result = show(&url, connection, stop, ready).await;
-    let gone = detach(|other| other == url).await;
-
-    // This waits for a download in progress. Cutting one short confuses the camera.
-    if let Some(camera) = source.photos.lock().await.camera.take()
-        && let Err(error) = camera.close().await
+    let camera = Arc::into_inner(source)
+        .context("the image server is still running")?
+        .photos
+        .into_inner()
+        .camera;
+    if let Err(error) = camera.close().await
         && !matches!(result, Ok(End::Unplugged))
     {
         eprintln!("Warning: the camera did not disconnect cleanly: {error}");
     }
-    if !gone {
-        eprintln!("The drive could not be ejected. Eject \"{LABEL}\" in Finder.");
-    }
     result
 }
 
+/// Keep both locks until the camera is closed, including on errors.
+pub async fn for_import() -> Result<Session> {
+    let mut session = Session::import().await?;
+    clean_up(&mut session).await?;
+    Ok(session)
+}
+
 async fn show(
+    session: &Session,
     url: &str,
     connection: Option<DeviceId>,
     stop: &mut Stop,
@@ -120,36 +150,23 @@ async fn show(
     };
     ready(&folder);
     tokio::select! {
-        end = wait(&folder, connection) => Ok(end),
+        end = wait(session, &folder, connection) => end,
         () = &mut stop => Ok(End::Stopped),
     }
 }
 
-/// Eject any drive of ours, whichever process made it. Returns whether there was one.
-pub async fn eject() -> Result<bool> {
-    let info = run("/usr/bin/hdiutil", &["info"]).await?;
-    if devices(&info, is_ours).is_empty() {
-        return Ok(false);
-    }
-    if !detach(is_ours).await {
-        bail!("could not eject the drive \"{LABEL}\"");
-    }
-    Ok(true)
-}
-
-fn is_ours(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:") && url.ends_with(IMAGE)
-}
-
-/// Wait until the drive or the camera is gone.
-async fn wait(folder: &Path, connection: Option<DeviceId>) -> End {
+/// Wait until the drive or camera is gone, or the importer needs the camera.
+async fn wait(session: &Session, folder: &Path, connection: Option<DeviceId>) -> Result<End> {
     loop {
         sleep(Duration::from_secs(1)).await;
         if !is_mounted(folder).await {
-            return End::Ejected;
+            return Ok(End::Ejected);
         }
         if connection.is_some() && camera::connection() != connection {
-            return End::Unplugged;
+            return Ok(End::Unplugged);
+        }
+        if session.import_requested()? {
+            return Ok(End::Import);
         }
     }
 }
@@ -196,65 +213,90 @@ fn mount_point(output: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Eject the disk images whose address matches. Returns whether they are all gone.
-async fn detach(matches: impl Fn(&str) -> bool) -> bool {
+/// Only the camera lock holder may detach the exact URL it recorded, including
+/// after a crash. Recheck before forcing an eject in case the disk number changed.
+async fn clean_up(session: &mut Session) -> Result<()> {
+    let url = session.previous()?;
+    if url.is_empty() {
+        return Ok(());
+    }
+    if !valid_image_url(&url) {
+        session.record("")?;
+        bail!(
+            "cleared an incomplete camera session record. Eject any remaining camera drive in Finder and try again"
+        );
+    }
     let find = async || {
         let info = run("/usr/bin/hdiutil", &["info"]).await?;
-        anyhow::Ok(devices(&info, &matches))
+        device(&info, &url)
     };
-    let Ok(found) = find().await else {
-        return false;
-    };
-    if found.is_empty() {
-        return true;
-    }
-    for device in found {
-        // Some program may still have a photo open. The drive is read-only, so
-        // forcing it out loses nothing. The check below catches any failure.
-        if run("/usr/sbin/diskutil", &["eject", &device])
-            .await
-            .is_err()
+    if let Some(disk) = find().await? {
+        if run("/usr/sbin/diskutil", &["eject", &disk]).await.is_err()
+            && find().await?.as_ref() == Some(&disk)
         {
-            let _ = run("/usr/bin/hdiutil", &["detach", "-force", &device]).await;
+            run("/usr/bin/hdiutil", &["detach", "-force", &disk]).await?;
+        }
+        if find().await?.is_some() {
+            bail!("could not eject the drive \"{LABEL}\". Eject it in Finder");
         }
     }
-    find().await.is_ok_and(|left| left.is_empty())
+    session.record("")
 }
 
-/// Pick matching devices from the output of `hdiutil info`.
-fn devices(info: &str, matches: impl Fn(&str) -> bool) -> Vec<String> {
-    let mut found = Vec::new();
+fn valid_image_url(url: &str) -> bool {
+    let Some((port, rest)) = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((token, name)) = rest.split_once('/') else {
+        return false;
+    };
+    port.parse::<u16>().is_ok_and(|n| n != 0)
+        && token.len() == 32
+        && token.bytes().all(|c| c.is_ascii_hexdigit())
+        && name == IMAGE
+}
+
+/// Find the whole disk in one matching section of hdiutil info.
+fn device(info: &str, url: &str) -> Result<Option<String>> {
+    let mut found = None;
     let mut wanted = false;
     for line in info.lines() {
-        if let Some((key, value)) = line.split_once(':')
-            && key.trim() == "image-path"
+        if line.starts_with("====")
+            || line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.trim() == "image-path")
         {
-            wanted = matches(value.trim());
+            if wanted {
+                bail!("macOS did not identify the camera disk");
+            }
+            wanted = line
+                .split_once(':')
+                .is_some_and(|(_, value)| value.trim() == url);
         } else if wanted && line.starts_with("/dev/") {
-            // The first device is the whole disk. Any others are parts of it.
-            found.extend(line.split_whitespace().next().map(str::to_owned));
+            let disk = line.split_whitespace().next().unwrap_or_default();
+            if found.is_some()
+                || !disk
+                    .strip_prefix("/dev/disk")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                bail!("could not uniquely identify the camera disk");
+            }
+            found = Some(disk.to_owned());
             wanted = false;
         }
     }
-    found
-}
-
-pub async fn run(program: &str, arguments: &[&str]) -> Result<String> {
-    let output = Command::new(program)
-        .args(arguments)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("could not run {program}"))?;
-    if !output.status.success() {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    if wanted {
+        bail!("macOS did not identify the camera disk");
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(found)
 }
 
 fn secret() -> io::Result<String> {
     let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
 }
 
@@ -265,13 +307,13 @@ struct Source {
 }
 
 struct Photos {
-    camera: Option<Camera>,
+    camera: Camera,
     /// Photos fetched lately, newest last.
     recent: VecDeque<(usize, Arc<[u8]>)>,
 }
 
 impl Source {
-    fn new(camera: Camera) -> Result<Self> {
+    async fn new(camera: Camera) -> Result<Self> {
         let now = SystemTime::now();
         let files: Vec<File> = camera
             .items
@@ -286,10 +328,17 @@ impl Source {
                 modified: disc::date(item.modified().unwrap_or(now)),
             })
             .collect();
+        let disc = match Disc::new(LABEL, &files, disc::date(now)) {
+            Ok(disc) => disc,
+            Err(error) => {
+                let _ = camera.close().await;
+                return Err(error.into());
+            }
+        };
         Ok(Self {
-            disc: Disc::new(LABEL, &files, disc::date(now))?,
+            disc,
             photos: Mutex::new(Photos {
-                camera: Some(camera),
+                camera,
                 recent: VecDeque::new(),
             }),
         })
@@ -310,7 +359,7 @@ impl Photos {
         if let Some((_, photo)) = self.recent.iter().find(|(i, _)| *i == index) {
             return Ok(photo.clone());
         }
-        let camera = self.camera.as_ref().context("the camera is closed")?;
+        let camera = &self.camera;
         let item = &camera.items[index];
         let photo = camera
             .download(item)
@@ -328,22 +377,37 @@ impl Photos {
     }
 }
 
-/// A small web server, with just enough HTTP for macOS to read a disk image.
-async fn serve(listener: TcpListener, path: String, source: Arc<Source>) {
+/// Keep the server alive through detach, then close even idle HTTP connections.
+async fn serve<T>(
+    listener: TcpListener,
+    path: String,
+    source: &Arc<Source>,
+    operation: impl Future<Output = T>,
+) -> T {
     let path: Arc<str> = path.into();
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let (path, source) = (path.clone(), source.clone());
-                tokio::spawn(async move {
-                    // macOS reconnects if a connection breaks, so nothing is lost.
-                    let _ = answer(stream, &path, &source).await;
-                });
+    let mut clients = JoinSet::new();
+    let mut operation = pin!(operation);
+    let result = loop {
+        tokio::select! {
+            result = &mut operation => break result,
+            _ = clients.join_next(), if !clients.is_empty() => {}
+            incoming = listener.accept() => match incoming {
+                Ok((stream, _)) => {
+                    let (path, source) = (path.clone(), source.clone());
+                    clients.spawn(async move {
+                        // macOS reconnects if a connection breaks.
+                        let _ = answer(stream, &path, &source).await;
+                    });
+                }
+                Err(_) => sleep(Duration::from_millis(100)).await,
             }
-            // Such as too many open files. It may pass.
-            Err(_) => sleep(Duration::from_millis(100)).await,
         }
-    }
+    };
+    drop(listener);
+    // Wait for the current USB download. Interrupting one confuses the camera.
+    let _idle = source.photos.lock().await;
+    clients.shutdown().await;
+    result
 }
 
 /// Answer requests on one connection until the other side closes it.
@@ -470,43 +534,57 @@ mod tests {
         std::fs::create_dir(folder.path().join("IR202612")).unwrap();
         std::fs::write(folder.path().join("IR202612/a.jpeg"), &photo).unwrap();
 
-        let source = Arc::new(Source::new(simulated(folder.path()).await).unwrap());
+        let source = Arc::new(Source::new(simulated(folder.path()).await).await.unwrap());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, "/secret/x.iso".into(), source.clone()));
-        let ask = async |request: &str| {
-            let mut stream = TcpStream::connect(address).await.unwrap();
-            stream.write_all(request.as_bytes()).await.unwrap();
-            stream.shutdown().await.unwrap();
-            let mut reply = Vec::new();
-            stream.read_to_end(&mut reply).await.unwrap();
-            let at = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let body = reply.split_off(at + 4);
-            (String::from_utf8(reply).unwrap(), body)
-        };
+        let mut idle = serve(listener, "/secret/x.iso".into(), &source, async {
+            let ask = async |request: &str| {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await.unwrap();
+                let at = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let body = reply.split_off(at + 4);
+                (String::from_utf8(reply).unwrap(), body)
+            };
 
-        let (head, body) = ask("HEAD /secret/x.iso HTTP/1.1\r\n\r\n").await;
-        let size = source.disc.size();
-        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(head.contains(&format!("Content-Length: {size}\r\n")));
-        assert!(body.is_empty());
+            let (head, body) = ask("HEAD /secret/x.iso HTTP/1.1\r\n\r\n").await;
+            let size = source.disc.size();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(head.contains(&format!("Content-Length: {size}\r\n")));
+            assert!(body.is_empty());
 
-        let (_, whole) = ask("GET /secret/x.iso HTTP/1.1\r\n\r\n").await;
-        assert_eq!(whole.len() as u64, size);
-        assert!(whole.windows(photo.len()).any(|w| w == photo));
+            let (_, whole) = ask("GET /secret/x.iso HTTP/1.1\r\n\r\n").await;
+            assert_eq!(whole.len() as u64, size);
+            assert!(whole.windows(photo.len()).any(|w| w == photo));
 
-        // Two requests on one connection, as macOS does.
-        let one = "GET /secret/x.iso HTTP/1.1\r\nrange: bytes=131072-131081\r\n\r\n";
-        let (head, body) = ask(&one.repeat(2)).await;
-        assert!(head.starts_with("HTTP/1.1 206 "));
-        assert!(head.contains(&format!("Content-Range: bytes 131072-131081/{size}\r\n")));
-        assert_eq!(body[..10], whole[131_072..131_082]);
-        assert!(body[10..].starts_with(b"HTTP/1.1 206 "));
+            // Two requests on one connection, as macOS does.
+            let one = "GET /secret/x.iso HTTP/1.1\r\nrange: bytes=131072-131081\r\n\r\n";
+            let (head, body) = ask(&one.repeat(2)).await;
+            assert!(head.starts_with("HTTP/1.1 206 "));
+            assert!(head.contains(&format!("Content-Range: bytes 131072-131081/{size}\r\n")));
+            assert_eq!(body[..10], whole[131_072..131_082]);
+            assert!(body[10..].starts_with(b"HTTP/1.1 206 "));
 
-        let (head, _) = ask("GET /guess/x.iso HTTP/1.1\r\n\r\n").await;
-        assert!(head.starts_with("HTTP/1.1 404 "));
-        let far = format!("GET /secret/x.iso HTTP/1.1\r\nRange: bytes={size}-\r\n\r\n");
-        assert!(ask(&far).await.0.starts_with("HTTP/1.1 416 "));
+            let (head, _) = ask("GET /guess/x.iso HTTP/1.1\r\n\r\n").await;
+            assert!(head.starts_with("HTTP/1.1 404 "));
+            let far = format!("GET /secret/x.iso HTTP/1.1\r\nRange: bytes={size}-\r\n\r\n");
+            assert!(ask(&far).await.0.starts_with("HTTP/1.1 416 "));
+            let mut idle = TcpStream::connect(address).await.unwrap();
+            idle.write_all(b"HEAD /secret/x.iso HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            next_request(&mut idle, &mut Vec::new())
+                .await
+                .unwrap()
+                .unwrap();
+            idle
+        })
+        .await;
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        assert!(TcpStream::connect(address).await.is_err());
+        assert_eq!(Arc::strong_count(&source), 1);
     }
 
     #[test]
@@ -550,7 +628,17 @@ mod tests {
             image-type      : read-only\n\
             /dev/disk9\t\t/Volumes/TC004 Mini\n\
             /dev/disk9s1\t\t\n";
-        assert_eq!(devices(info, |url| url.ends_with(IMAGE)), ["/dev/disk9"]);
-        assert!(devices(info, |_| false).is_empty());
+        let url = "http://127.0.0.1:5000/abc/tc004-mini.iso";
+        assert_eq!(device(info, url).unwrap().as_deref(), Some("/dev/disk9"));
+        assert!(device(&info.replace("abc", "def"), url).unwrap().is_none());
+        assert!(
+            device(&info.replace("tc004-mini", "backup-tc004-mini"), url)
+                .unwrap()
+                .is_none()
+        );
+        assert!(device(&info.repeat(2), url).is_err());
+        assert!(device(&info.replace("disk9", "disk9s1"), url).is_err());
+        assert!(!valid_image_url(url));
+        assert!(valid_image_url(&url.replace("abc", &secret().unwrap())));
     }
 }
