@@ -176,6 +176,19 @@ brew install pmbaumgartner/tap/tc004
 
 This downloads a ready-made program for Apple silicon and Intel Macs.
 
+To update it later:
+
+```bash
+brew update
+brew upgrade pmbaumgartner/tap/tc004
+```
+
+If you use `tc004 watch` in the background, restart it after an update:
+
+```bash
+brew services restart pmbaumgartner/tap/tc004
+```
+
 To build it yourself, install [Rust](https://rustup.rs) 1.90 or later and run this
 from this folder:
 
@@ -208,6 +221,23 @@ One camera, 35 photos, and macOS 27 on Apple silicon. Older versions of macOS, L
 and Windows are untested.
 
 The photo format and the camera's bugs are described in `src/thermal.rs`.
+
+## Release a new version
+
+1. Change `version` in `Cargo.toml`. Run `cargo build` to update `Cargo.lock`, then
+   commit both files and push them.
+2. Push a tag that matches the version:
+
+   ```bash
+   git tag -a v0.2.0 -m "tc004 0.2.0"
+   git push origin v0.2.0
+   ```
+
+   GitHub then runs the tests, builds the program and publishes the download. The
+   steps are in `.github/workflows/release.yml`.
+3. When the workflow finishes, copy the checksum from its summary.
+4. In [homebrew-tap](https://github.com/pmbaumgartner/homebrew-tap), open
+   `Formula/tc004.rb`. Change the version in `url`, replace `sha256`, then commit and push.
 
 ## License
 
