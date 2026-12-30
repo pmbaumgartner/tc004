@@ -1,0 +1,42 @@
+name: Release
+
+# Pushing a version tag such as v0.1.0 builds one binary for Apple silicon and
+# Intel Macs and attaches it to a GitHub release. The Homebrew formula installs it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir dist
+          lipo -create -output dist/tc004 \
+            target/aarch64-apple-darwin/release/tc004 \
+            target/x86_64-apple-darwin/release/tc004
+          cp LICENSE README.md dist/
+          dist/tc004 --version
+          tar -czf tc004-macos-universal.tar.gz -C dist tc004 LICENSE README.md
+      - name: Publish
+        run: |
+          shasum -a 256 tc004-macos-universal.tar.gz | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "$GITHUB_REF_NAME" tc004-macos-universal.tar.gz --verify-tag --generate-notes

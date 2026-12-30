@@ -29,36 +29,17 @@ This part works only on macOS.
 `tc004 watch` waits in the background and shows the drive each time you plug in the
 camera. After you eject the drive, it stays away until you plug the camera in again.
 
-To start it now and each time you log in, [install](#install) `tc004` and run:
+To start it now and each time you log in, [install](#install) `tc004` with Homebrew
+and run:
 
 ```bash
-cat > ~/Library/LaunchAgents/tc004.watch.plist <<END
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>tc004.watch</string>
-  <key>ProgramArguments</key>
-  <array><string>$HOME/.cargo/bin/tc004</string><string>watch</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/tc004.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/tc004.log</string>
-</dict>
-</plist>
-END
-launchctl bootstrap gui/$UID ~/Library/LaunchAgents/tc004.watch.plist
+brew services start pmbaumgartner/tap/tc004
 ```
 
-To turn it off:
+To turn it off, run the same command with `stop` instead of `start`. To restart it,
+use `restart`.
 
-```bash
-launchctl bootout gui/$UID/tc004.watch
-rm ~/Library/LaunchAgents/tc004.watch.plist
-```
-
-Problems appear as notifications and in `~/Library/Logs/tc004.log`. To restart
-the watcher, run `launchctl kickstart -k gui/$UID/tc004.watch`.
+Problems appear as notifications and in `$(brew --prefix)/var/log/tc004.log`.
 
 `tc004 watch` stops the macOS camera service
 [without asking](#if-macos-is-using-the-camera) only when it can confirm the
@@ -187,10 +168,19 @@ the bytes moved earlier in the file. Zero means no block repair was applied.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.90 or later. From this folder:
+With [Homebrew](https://brew.sh):
 
 ```bash
-cargo install --path .
+brew install pmbaumgartner/tap/tc004
+```
+
+This downloads a ready-made program for Apple silicon and Intel Macs.
+
+To build it yourself, install [Rust](https://rustup.rs) 1.90 or later and run this
+from this folder:
+
+```bash
+cargo install --locked --path .
 ```
 
 ## If macOS is using the camera
